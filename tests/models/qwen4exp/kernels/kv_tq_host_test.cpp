@@ -185,12 +185,15 @@ void test_pools_binding() {
     st.tq.centroids[1] = 2.0f;
     st.tq.centroids[2] = 3.0f;
     st.tq.centroids[3] = 4.0f;
+    st.tq.k_bits = 8;   // non-default widths must reach the pools unchanged
+    st.tq.v_bits = 3;
     st.page_table = reinterpret_cast<int32_t*>(0xD4);
     const basalt::kernels::QsaAttnPools pools = basalt::core::qsa_attn_pools(st);
     bool ok = pools.k_tq == st.k_tq && pools.v_tq == st.v_tq && pools.tq_S == st.tq.S &&
               pools.page_table == st.page_table;
     for (int i = 0; i < 4 && ok; ++i) ok = pools.tq_centroids[i] == st.tq.centroids[i];
     report(5, "qsa_attn_pools binds the mode-8 pools, the projection and the centroids", ok);
+    report(5, "qsa_attn_pools carries the selected K/V widths", pools.k_bits == 8 && pools.v_bits == 3);
     const auto slot = basalt::core::verify_detail::qsa_segment_slot(st, dummy<float>());
     const auto segmented = slot.pools();
     bool slot_ok = slot.k_tq == st.k_tq && slot.v_tq == st.v_tq && slot.tq.S == st.tq.S &&
@@ -225,6 +228,22 @@ void test_cli_validators() {
     resident.kv = "turboquant";
     resident.kv_resident = 0;
     report(6, "turboquant accepts resident-only mode", !validate_kv_streaming(resident).has_value());
+
+    // K/V width selection: 1, 2, 3, 4, 8 are valid; anything else is refused.
+    Options widths{};
+    widths.kv = "turboquant";
+    widths.tq_k_bits = 8;
+    widths.tq_v_bits = 1;
+    report(6, "turboquant accepts --tq-k-bits 8 and --tq-v-bits 1",
+           !validate_kv_streaming(widths).has_value());
+    Options bad_k{};
+    bad_k.kv = "turboquant";
+    bad_k.tq_k_bits = 5;
+    report(6, "turboquant refuses --tq-k-bits 5", validate_kv_streaming(bad_k) == 2);
+    Options bad_v{};
+    bad_v.kv = "turboquant";
+    bad_v.tq_v_bits = 0;
+    report(6, "turboquant refuses --tq-v-bits 0", validate_kv_streaming(bad_v) == 2);
 }
 
 }  // namespace

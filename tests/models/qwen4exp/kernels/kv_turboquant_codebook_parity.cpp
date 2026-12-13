@@ -70,6 +70,28 @@ void test_codebook() {
                      cb128.centroids[2] < cb128.centroids[3] && cb128.mse_per_coord > 0.0 &&
                      std::fabs(cb128.centroids[0] + cb128.centroids[3]) < 1e-12;
     report(2, "structure holds at d=128 too", other_dim);
+
+    // Every selectable width solves to a valid codebook: 2^bits sorted, antisymmetric centroids separated by
+    // midpoint boundaries, with a positive cost that strictly improves as the width grows.
+    double prev_mse = 1e9;
+    bool widths_ok = true;
+    for (int bits : {1, 2, 3, 4, 8}) {
+        TqCodebook cwb{};
+        tq_lloyd_max_codebook(256, cwb, bits);
+        const int n = 1 << bits;
+        if (cwb.bits != bits) widths_ok = false;
+        for (int i = 0; i < n && widths_ok; ++i) {
+            if (i > 0 && !(cwb.centroids[i - 1] < cwb.centroids[i])) widths_ok = false;
+            if (std::fabs(cwb.centroids[i] + cwb.centroids[n - 1 - i]) > 1e-9) widths_ok = false;
+            if (i + 1 < n) {
+                const double mid = 0.5 * (cwb.centroids[i] + cwb.centroids[i + 1]);
+                if (std::fabs(cwb.boundaries[i] - mid) > 1e-9) widths_ok = false;
+            }
+        }
+        if (!(cwb.mse_per_coord > 0.0) || !(cwb.mse_per_coord < prev_mse)) widths_ok = false;
+        prev_mse = cwb.mse_per_coord;
+    }
+    report(2, "every selectable width (1,2,3,4,8) yields a valid, strictly better codebook", widths_ok);
 }
 
 // [3/5]: the deterministic QJL projection generator.
