@@ -147,6 +147,13 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(entry.shared_words, ["--kv", "int8", "--resident-experts"])
         self.assertEqual(entry.own_words, ["--max-context", "32768"])
 
+    def test_kv_values_pass_through_unchanged(self):
+        # The server does not whitelist --kv's value: the engine validates it at start (a model refuses the
+        # other's values), so a value added to the table, turboquant for instance, reaches argv unchanged.
+        p = conf({"engine": {"kv": "turboquant"}, "models": [{"model": "a.basalt"}]})
+        cfg = load_config_file(p, build_parser())
+        self.assertEqual(cfg.models[0].shared_words, ["--kv", "turboquant"])
+
     def test_paths_are_relative_to_the_file(self):
         p = conf({"server": {"tokenizer": "tok"}, "models": [{"model": "m/x.basalt"}]})
         cfg = load_config_file(p, build_parser())
