@@ -204,7 +204,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.kv_q4 = false;
     }
     st.kv_rot = st.kv_q4 || st.kv_k8v5 || st.kv_tq;   // K8V4 rotates only V (below); K8V5 and TurboQuant rotate K, V and Q
-    if (st.kv_tq) st.tq = basalt::kernels::tq_shared_consts(s.head_dim, g_kv_tq_k_bits);   // device memory: outside any graph
+    if (st.kv_tq) {
+        st.tq = basalt::kernels::tq_shared_consts(s.head_dim, g_kv_tq_k_bits);   // device memory: outside any graph
+        st.tq.v_bits = g_kv_tq_v_bits;   // the shared consts are keyed by K width only; the V width is per-state
+    }
     st.kv_mode = p.mode;
     st.n_slots = p.slots;
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
@@ -657,7 +660,10 @@ uint64_t qsa_prompt_state_carve(const ModelGeometry& g, int64_t max_cells, void*
     const uint64_t n = qsa_prompt_layout(g, max_cells, reinterpret_cast<uint8_t*>(base), st);
     // The codec constants need device memory, so the sizing pass (qsa_prompt_state_bytes) must not build
     // them; the carve does - once per head_dim for the whole process.
-    if (st.kv_tq) st.tq = basalt::kernels::tq_shared_consts(qsa_shapes(g).head_dim);
+    if (st.kv_tq) {
+        st.tq = basalt::kernels::tq_shared_consts(qsa_shapes(g).head_dim, g_kv_tq_k_bits);
+        st.tq.v_bits = g_kv_tq_v_bits;   // the shared consts are keyed by K width only; the V width is per-state
+    }
     return n;
 }
 
