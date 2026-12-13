@@ -112,6 +112,7 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
     qsa_set_kv_hybrid(hybrid);
     qsa_set_kv_k8v5(k8v5);
     qsa_set_kv_turboquant(tq);
+    CHECK(qsa_kv_turboquant() == tq);   // the getter the state code reads back
     const ModelGeometry g;
     // cell bounds mid-page and mid-block; a streamed session needs more cells than it keeps in VRAM
     const int64_t K = 10, cells = streamed ? qsa_kv_resident_min() + 3000 : 2600, lb = 37, a0 = 1001, c1 = 2302;
@@ -132,6 +133,7 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
     qsa_set_kv_resident(0);
     qsa_set_kv_elastic(0);
     CHECK(ss.qsa_states[ss.qsa_primary()].kv_mode == (streamed ? 1 : 0));
+    if (tq) CHECK(qsa_kv_mode_code(ss.qsa_states[ss.qsa_primary()]) == 8);   // the kernels' mode code
     if (elastic) {
         CHECK(ss.qsa_states[ss.qsa_primary()].kv_group != nullptr && ss.qsa_states[ss.qsa_primary()].page_mul > 1);
     }
@@ -280,8 +282,32 @@ int main() {
         run_format("hybrid K8V4", false, false, true, dev, false, true);
         run_format("K8V5", false, false, false, dev, false, true, true);
         run_format("turboquant", false, false, false, dev, false, true, false, true, true);
+        // non-elastic TurboQuant: the plain per-state pools (the run above covers the grouped arena path)
+        run_format("turboquant", false, false, false, dev, false, false, false, true, true);
         run_format("int8", true, false, false, dev, false, true, false, false);
         if (n < 2) break;
+    }
+    // TurboQuant refuses KV streaming at the state level too (program/cli/options.cpp refuses it first)
+    {
+        qsa_set_kv_int8(false);
+        qsa_set_kv_fp4(false);
+        qsa_set_kv_hybrid(false);
+        qsa_set_kv_k8v5(false);
+        qsa_set_kv_turboquant(true);
+        qsa_set_kv_elastic(0);
+        qsa_set_kv_resident(qsa_kv_resident_min());
+        const ModelGeometry g;
+        const int64_t K = 10, cells = qsa_kv_resident_min() + 3000;
+        void* sb = nullptr;
+        cudaSetDevice(0);
+        const uint64_t sbytes = session_bytes(g, cells, K);
+        SessionState ss;
+        CHECK(cudaMalloc(&sb, sbytes) == cudaSuccess);
+        const uint64_t r = session_init(g, cells, K, sb, ss);
+        CHECK(r == 0);   // the backstop refuses; session_init released the half-built state itself
+        qsa_set_kv_turboquant(false);
+        qsa_set_kv_resident(0);
+        cudaFree(sb);
     }
     if (g_fail) { std::printf("prompt_split_state_test: %d failures\n", g_fail); return 1; }
     std::printf("prompt_split_state_test: ok\n");
