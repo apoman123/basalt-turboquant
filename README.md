@@ -97,7 +97,7 @@ $body = '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the w
 (Invoke-RestMethod -Uri 'http://127.0.0.1:8080/v1/chat/completions' -Method Post -ContentType 'application/json' -Body $body).choices[0].message.content
 ```
 
-See [configuration](docs/configuration/index.md) and [example configurations](docs/configuration/examples.md) for other context sizes, KV storage formats (the `kv` setting; Qwen4-35B-A3B and Flash-Next also take the experimental `turboquant`, [measured cost](docs/precision/qwen4-35b-a3b.md#turboquant-experimental)) and multi-GPU setups.
+See [configuration](docs/configuration/index.md) and [example configurations](docs/configuration/examples.md) for other context sizes, KV storage formats (the `kv` setting; Qwen4-35B-A3B and Flash-Next also take the experimental `turboquant`, with selectable K/V code widths, [measured cost](docs/precision/qwen4-35b-a3b.md#turboquant-experimental)) and multi-GPU setups.
 
 ## Models
 

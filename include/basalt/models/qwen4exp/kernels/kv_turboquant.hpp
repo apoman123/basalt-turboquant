@@ -1,12 +1,13 @@
 // include/basalt/models/qwen4exp/kernels/kv_turboquant.hpp - TurboQuant KV storage (`--kv turboquant`).
 //
 // The rotated key (H: the orthonormal 256-point Hadamard every format here already shares) is unit-normalized
-// and its coordinates quantized with the 2-bit Lloyd-Max codebook of the sphere-coordinate marginal Beta(d) - a
+// and its coordinates quantized with the Lloyd-Max codebook of the sphere-coordinate marginal Beta(d) - a
 // fixed codebook, so no per-block scale is stored (the PolarQuant design: rotate first, then the standard
 // quantizer with most of the bits). The residual keeps a 1-bit QJL correction: sign(S r) against a fixed
 // per-layer Gaussian projection S, which makes the attention score an UNBIASED estimate of the true score at
-// one extra bit per coordinate (TurboQuant, Zandieh & Mirrokni 2026). The value side is asymmetric 4-bit group
-// quantization (group 32), rotated like K8V5's V.
+// one extra bit per coordinate (TurboQuant, Zandieh & Mirrokni 2026). The value side is asymmetric group
+// quantization (group 32), rotated like K8V5's V. The code widths are selectable (`--tq-k-bits`, `--tq-v-bits`;
+// 1, 2, 3, 4 or 8 bits, defaults 2 and 4); the byte figures below are at the defaults.
 //
 // Bytes per cell (head_dim 256, 2 KV heads): 2 x (100 + 160) = 520, against 2,048 fp16, 1,056 INT8, 928 k8v5.
 // The query is rotated too, so <Hq, Hk> = <q, k>; the attention output is rotated back with H, exactly as

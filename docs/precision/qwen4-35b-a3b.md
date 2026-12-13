@@ -162,8 +162,11 @@ The pack SHA-256 is `82d6bdee6ec49ecf56ba38c55265d698d0954070ca8089c368820c14bfd
 ### TurboQuant (experimental)
 
 `--kv turboquant` uses 520 bytes per QSA cell versus INT8's 1,056 and FP16's 2,048: 50.8% less KV storage than
-INT8. K holds 2-bit Lloyd-Max codes and 1-bit QJL residual signs; V uses asymmetric 4-bit groups. It is resident-only
-(no `--kv-resident` or ring); the MTP drafter keeps INT8 KV. The cache saving is not a whole-model VRAM reduction.
+INT8. K holds Lloyd-Max codes and 1-bit QJL residual signs; V uses asymmetric groups; the code widths are
+selectable with `--tq-k-bits` and `--tq-v-bits` (1, 2, 3, 4 or 8 bits each, defaults 2 and 4 — the measured figures
+below are at the defaults). A conversation stored on disk records its widths, and a restore reads the cache back at
+them. It is resident-only (no `--kv-resident` or ring); the MTP drafter keeps INT8 KV. The cache saving is not a
+whole-model VRAM reduction.
 
 On the local `Qwen4-35B-A3B-NVFP4.basalt` pack (SHA-256
 `09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3d07c0`) and the same BF16 assistant reference above,

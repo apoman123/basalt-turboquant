@@ -720,8 +720,9 @@ add_executable(kv_k8v5_parity tests/models/qwen4exp/kernels/kv_k8v5_parity.cpp)
 target_include_directories(kv_k8v5_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_k8v5_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_k8v5_parity COMMAND kv_k8v5_parity)
-# TurboQuant KV (2-bit Lloyd-Max K + 1-bit QJL signs + asymmetric 4-bit V): bitwise append/gather/sketch vs the
-# host packers, unbiasedness through the device fold, position/window and page-size invariance, timings.
+# TurboQuant KV (Lloyd-Max K at --tq-k-bits bits + 1-bit QJL signs + asymmetric V at --tq-v-bits bits): bitwise
+# append/gather/sketch vs the host packers, unbiasedness through the device fold, position/window and page-size
+# invariance, timings; run at the default widths and at several non-default pairs.
 add_executable(kv_turboquant_parity tests/models/qwen4exp/kernels/kv_turboquant_parity.cpp)
 target_include_directories(kv_turboquant_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_turboquant_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})

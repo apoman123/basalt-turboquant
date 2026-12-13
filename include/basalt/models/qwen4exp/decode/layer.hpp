@@ -220,9 +220,9 @@ struct QsaState {
     bool kv_k8v5 = false;
     uint8_t* k_q80 = nullptr;        ///< Q8_0 K blocks [page][kv_head][page_size][head_dim / 32 * 34]
     uint8_t* v_q51 = nullptr;        ///< Q5_1 V blocks [page][kv_head][page_size][head_dim / 32 * 24]
-    /// TurboQuant (`--kv turboquant`, kv_turboquant.hpp): rotated 2-bit Lloyd-Max K codes + 1-bit QJL
-    /// residual signs, V as asymmetric 4-bit groups - 520 B per cell. Mode 0 only, like K8V4/K8V5; the
-    /// drafter's ring stays plain INT8.
+    /// TurboQuant (`--kv turboquant`, kv_turboquant.hpp): rotated Lloyd-Max K codes + 1-bit QJL
+    /// residual signs, V as asymmetric groups - 520 B per cell at the default widths (`--tq-k-bits`,
+    /// `--tq-v-bits`: 1/2/3/4/8 bits). Mode 0 only, like K8V4/K8V5; the drafter's ring stays plain INT8.
     bool kv_tq = false;
     uint8_t* k_tq = nullptr;         ///< K rows [page][kv_head][page_size][tq_key_bytes(head_dim)]
     uint8_t* v_tq = nullptr;         ///< V rows [page][kv_head][page_size][tq_value_bytes(head_dim)]
@@ -348,8 +348,8 @@ bool qsa_kv_hybrid();
 /// K8V5 (`--kv k8v5`): K in rotated Q8_0 blocks, V in rotated Q5_1 blocks - 928 B per cell.
 void qsa_set_kv_k8v5(bool enabled);
 bool qsa_kv_k8v5();
-/// TurboQuant (`--kv turboquant`): rotated 2-bit Lloyd-Max K codes + 1-bit QJL residual signs, V as
-/// asymmetric 4-bit groups - 520 B per cell. Not with --kv-resident or a ring.
+/// TurboQuant (`--kv turboquant`): rotated Lloyd-Max K codes + 1-bit QJL residual signs, V as
+/// asymmetric groups - 520 B per cell at the default widths. Not with --kv-resident or a ring.
 void qsa_set_kv_turboquant(bool enabled);
 bool qsa_kv_turboquant();
 /// TurboQuant K/V codebook widths in bits (each 1, 2, 3, 4 or 8); defaults 2 (K) and 4 (V). Set before state init.
