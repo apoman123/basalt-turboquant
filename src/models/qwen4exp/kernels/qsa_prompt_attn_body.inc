@@ -117,6 +117,8 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
+    if (pools.k_tq != nullptr)   // TurboQuant: no tensor-core kernel for it; the caller falls back to the decode
+        return false;            // kernel's mode 8, which carries the QJL estimator
     if (pools.k_q80 != nullptr) {   // K8V5: Q8_0 K blocks + Q5_1 V blocks
         if (pools.v_q51 == nullptr) return false;
         return launch<7>(q, pools, ids, steps, cap, s, attn, n_q, st);
@@ -146,6 +148,7 @@ bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int3
         return false;
     cudaStream_t st = (cudaStream_t) stream;
     if (pools.k_q80) return false;   // K8V5: no gated kernel for it
+    if (pools.k_tq) return false;    // TurboQuant: no gated kernel for it
     if (pools.k_q4) {   // NVFP4 rotates q in the gated kernel's prologue and the output in its epilogue
         if (pools.v_q4 == nullptr || !pools.kv_fp4) return false;
         return launch_warp<KV3_NVFP4, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, q_full, out16);

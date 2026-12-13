@@ -211,7 +211,7 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
         !steps || !pools.page_table || cap > 4 * 513 || scratch == nullptr ||
         scratch_bytes < qsa_prompt_union_scratch_bytes(n_q) || (q_codes && (!q_full || !q_scales || s.n_head_kv > 8)))
         return false;
-    if (pools.k_q80 || pools.k_q4 || pools.v_q4 || pools.v_q51) return false;
+    if (pools.k_q80 || pools.k_q4 || pools.v_q4 || pools.v_q51 || pools.k_tq || pools.v_tq || pools.tq_S) return false;
     const bool q8 = pools.k_q != nullptr;
     if (q8 ? (!pools.v_q || !pools.k_scale || !pools.v_scale) : (!pools.k_pool || !pools.v_pool)) return false;
     cudaStream_t st = (cudaStream_t) stream;

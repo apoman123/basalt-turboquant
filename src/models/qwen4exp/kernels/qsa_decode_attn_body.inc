@@ -127,6 +127,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
     __shared__ __align__(16) float sq[G][HD];     // 12 KB: this KV head's query heads
+    __shared__ float sqsk[(KV_MODE == 8 ? G : 1)][HD];  // mode 8: the QJL sketch S*q' per query head (1 KB otherwise)
     __shared__ float sp[G][CHUNK];                // scores, then probabilities
     __shared__ long long srow[CHUNK];             // pool row of each cell (page, kv head, slot)
     const int n_ids = __ldg(step + kStepWidth);
@@ -148,6 +149,13 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
         p = tab.slots[sl].pools();
     }
     for (int i = t; i < G * HD; i += THREADS) sq[i / HD][i % HD] = q[(size_t) (kvh * G) * HD + i];
+    if constexpr (KV_MODE == 8) {
+        // The QJL sketch S*q' for this block's query heads, from the rotated query rows in global memory (the
+        // same matvec the append kernels use). Computed in-block: no prelude launch, no caller buffer, and on
+        // the decode hot path (one query) the work each chunk block repeats is negligible.
+        for (int h = 0; h < G; ++h)
+            tq_s_matvec_warp(p.tq_S, q + (size_t) (kvh * G + h) * HD, &sqsk[h][0], HD, warp, WARPS, lane);
+    }
     if (t < CHUNK) {
         long long r = -1;
         if (t < n_here) {
@@ -161,21 +169,52 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     }
     __syncthreads();
     // scores: each warp takes cells warp, warp+8, ...; each lane holds 8 of the 256 dimensions.
-    for (int c = warp; c < CHUNK; c += WARPS) {
-        if (c >= n_here || srow[c] < 0) {
-            if (lane < G) sp[lane][c] = -FLT_MAX;
-            continue;
-        }
-        float k8[8];
-        load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+    if constexpr (KV_MODE == 8) {
+        // TurboQuant: the score is the QJL estimator - the MSE part against the centroid reconstruction and
+        // the QJL part against the sketch, each scaled by the row's stored fp16 norms; the codes and sign
+        // bits come from the K row. Same warp-per-cell structure as the exact paths.
+        const float kTqQjlScale = kTqQjlScaleNum / HD;
+        for (int c = warp; c < CHUNK; c += WARPS) {
+            if (c >= n_here || srow[c] < 0) {
+                if (lane < G) sp[lane][c] = -FLT_MAX;
+                continue;
+            }
+            const uint8_t* krow = p.k_tq + (uint64_t) srow[c] * tq_key_bytes(HD);
+            const uint16_t* np = reinterpret_cast<const uint16_t*>(krow + HD / 4 + HD / 8);
+            const float norm = f32_from_f16(__ldg(np));
+            const float qjl = kTqQjlScale * f32_from_f16(__ldg(np + 1));
+            for (int h = 0; h < G; ++h) {
+                float dm = 0.0f, ds = 0.0f;
 #pragma unroll
-        for (int h = 0; h < G; ++h) {
-            const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
-            const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
-            float s = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
-                      k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
-            s = warp_sum(s);
-            if (lane == 0) sp[h][c] = s * scale;
+                for (int j = 0; j < 8; ++j) {
+                    const int d = lane * 8 + j;
+                    const int code = (krow[d / 4] >> (2 * (d % 4))) & 3;
+                    dm = fmaf(p.tq_centroids[code], sq[h][d], dm);
+                    const float sgn = ((krow[HD / 4 + d / 8] >> (d % 8)) & 1) ? 1.0f : -1.0f;
+                    ds = fmaf(sgn, sqsk[h][d], ds);
+                }
+                dm = warp_sum(dm);
+                ds = warp_sum(ds);
+                if (lane == 0) sp[h][c] = scale * (norm * dm + qjl * ds);
+            }
+        }
+    } else {
+        for (int c = warp; c < CHUNK; c += WARPS) {
+            if (c >= n_here || srow[c] < 0) {
+                if (lane < G) sp[lane][c] = -FLT_MAX;
+                continue;
+            }
+            float k8[8];
+            load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
+                const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
+                float s = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
+                          k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
+                s = warp_sum(s);
+                if (lane == 0) sp[h][c] = s * scale;
+            }
         }
     }
     __syncthreads();
@@ -214,6 +253,12 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
             const int e = t % K8V5_BLOCK;
             const int code = ((blk->qs[e & 15] >> (e < 16 ? 0 : 4)) & 15) | (int) ((qh >> e) & 1u) << 4;
             v = d * (float) code + m;
+        } else if constexpr (KV_MODE == 8) {   // TurboQuant: V from 4-bit groups (fp16 d and m per 32), rotated
+            const tq_v_group* grp = reinterpret_cast<const tq_v_group*>(
+                                        p.v_tq + (uint64_t) srow[c] * tq_value_bytes(HD)) + t / TQ_BLOCK;
+            const int e = t % TQ_BLOCK;
+            const int code = (grp->codes[e / 2] >> (4 * (e % 2))) & 15;
+            v = f32_from_f16(grp->d) * (float) code + f32_from_f16(grp->m);
         } else if constexpr (KV_MODE == 4) {   // NVFP4 (E2M1 + E4M3/16), rotated
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
             const int b = t / QK4_0;
@@ -279,9 +324,14 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         basalt::log::error("basalt", "qsa_decode_attn_batch: unsupported geometry or missing buffers");
         std::exit(1);
     }
-    const int kv_mode = pools.k_q80 != nullptr ? 7
+    const int kv_mode = pools.k_tq != nullptr ? 8
+                        : pools.k_q80 != nullptr ? 7
                         : pools.k_q4 != nullptr ? 4
                         : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3 : (pools.k_q != nullptr ? 1 : 0));
+    if (kv_mode == 8 && (!pools.v_tq || !pools.tq_S)) {
+        basalt::log::error("basalt", "qsa_decode_attn_batch: incomplete TurboQuant pools");
+        std::exit(1);
+    }
     if (kv_mode == 4 && (!pools.v_q4 || !pools.kv_fp4)) {
         basalt::log::error("basalt", "qsa_decode_attn_batch: incomplete NVFP4 pools");
         std::exit(1);
@@ -295,7 +345,10 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
-    if (kv_mode == 7)
+    if (kv_mode == 8)
+        ATTN_CHUNK(8)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
+                                                        scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    else if (kv_mode == 7)
         ATTN_CHUNK(7)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     else if (kv_mode == 4)
@@ -346,6 +399,33 @@ void qsa_decode_attn_seg_k8v5(const float* q, const QsaSegTable& t, const int32_
     }
 }
 
+void qsa_decode_attn_seg_tq(const float* q, const QsaSegTable& t, const int32_t* ids, const int32_t* steps,
+                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
+    if (n_q <= 0) return;
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
+        n_q > 65535 || t.n_rows < n_q) {
+        basalt::log::error("basalt", "qsa_decode_attn_seg_tq: unsupported geometry or missing buffers");
+        std::exit(1);
+    }
+    const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
+    const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
+    float* part_acc = scratch;
+    float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
+    float* part_l = part_m + (size_t) n_chunks * s.n_head;
+    const float scale = 1.0f / sqrtf((float) HD);
+    const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
+    cudaStream_t st = (cudaStream_t) stream;
+    attn_chunk_kernel<8, true><<<grid, THREADS, 0, st>>>(q, QsaAttnPools{}, ids, steps, (int) s.n_head_kv, (int) s.page_size,
+                                                         scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride, t);
+    attn_merge_kernel<<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks,
+                                                                                  attn, stride);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "qsa_decode_attn_seg_tq: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
 uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s) {
     // the most chunks of any reader of this scratch: CHUNK-cell chunks, or qsa_dec_attn's verify_attn (two per 128 cells)
     const int64_t c64 = (cap + CHUNK - 1) / CHUNK, c128 = 2 * ((cap + 127) / 128);
@@ -360,13 +440,19 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
         basalt::log::error("basalt", "qsa_decode_attn: unsupported geometry or missing buffers");
         std::exit(1);
     }
-    const int kv_mode = pools.k_q80 != nullptr ? 7
+    const int kv_mode = pools.k_tq != nullptr ? 8
+                        : pools.k_q80 != nullptr ? 7
                         : pools.k_q4 != nullptr ? 4
                         : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3 : (pools.k_q != nullptr ? 1 : 0));
-    if (kv_mode == 7 ? (!pools.v_q51)
+    if (kv_mode == 8 && (!pools.v_tq || !pools.tq_S)) {
+        basalt::log::error("basalt", "qsa_decode_attn: incomplete TurboQuant pools");
+        std::exit(1);
+    }
+    // mode 8's pools were validated by the TurboQuant check above; k_pool/v_pool belong to mode 0 only
+    if (kv_mode != 8 && (kv_mode == 7 ? (!pools.v_q51)
                      : (kv_mode == 3 ? (!pools.k_scale || !pools.v_q4)
                      : (kv_mode == 4 ? (!pools.v_q4 || !pools.kv_fp4) : (kv_mode == 1 ? (!pools.v_q || !pools.k_scale || !pools.v_scale)
-                                                                                       : (!pools.k_pool || !pools.v_pool))))) {
+                                                                                       : (!pools.k_pool || !pools.v_pool)))))) {
         basalt::log::error("basalt", "qsa_decode_attn: incomplete KV pools");
         std::exit(1);
     }
@@ -377,7 +463,10 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv);
     cudaStream_t st = (cudaStream_t) stream;
-    if (kv_mode == 7)
+    if (kv_mode == 8)
+        ATTN_CHUNK(8)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
+                                                        scale, part_acc, part_m, part_l, n_chunks, 0, 0);
+    else if (kv_mode == 7)
         ATTN_CHUNK(7)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, 0, 0);
     else if (kv_mode == 4)

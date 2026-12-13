@@ -1,11 +1,12 @@
 // tests/models/qwen4exp/kernels/qsa_dec_fused_parity.cpp - qsa_dec_kv_post / qsa_dec_q_post against the separate kernels the verify
-// window ran, including rotated NVFP4 or INT8 appends with a host copy. Checks bitwise parity for windows of
-// 1..8 rows at every block phase, with and without a rotary offset, then measures the separate and fused stages.
-//   qsa_dec_fused_parity [iters] [split] [nvfp4]
+// window ran, including rotated NVFP4, INT8 or TurboQuant appends (the last with no host copy). Checks bitwise parity for
+// windows of 1..8 rows at every block phase, with and without a rotary offset, then measures the separate and fused stages.
+//   qsa_dec_fused_parity [iters] [split] [nvfp4] [turboquant]
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_turboquant.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/models/qwen4exp/kernels/native_rope.hpp"
@@ -57,6 +58,7 @@ template <typename T> void cpy(T* dst, const T* src, size_t n) { ck(cudaMemcpy(d
 struct State {
     int8_t *kq, *vq, *hkq, *hvq;
     uint8_t *k4, *v4, *hk4, *hv4;
+    uint8_t *ktq = nullptr, *vtq = nullptr;   // TurboQuant rows (device only: mode 0 has no host copy)
     uint16_t *ks, *vs, *hks, *hvs;
     float *tail, *dead, *pooled, *snap;
     int32_t* bpos;
@@ -67,6 +69,7 @@ int main(int argc, char** argv) {
     const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
     const bool split = argc > 2 && std::atoi(argv[2]) != 0;   // kv_post as its two parts
     const bool q4 = argc > 3 && std::atoi(argv[3]) != 0;
+    const bool tq = argc > 4 && std::atoi(argv[4]) != 0;     // TurboQuant pools instead of INT8 or NVFP4
     const k::QsaShapes s = k::qsa_real_shapes();
     const int NKV = (int) s.n_head_kv, HD = (int) s.head_dim, NH = (int) s.n_head, IQ = (int) s.idx_n_head,
               ID = (int) s.idx_dim, P = (int) s.page_size;
@@ -83,7 +86,11 @@ int main(int argc, char** argv) {
     up(d_table, table);
     State st[2]{};
     for (State& x : st) {
-        if (q4) {
+        if (tq) {
+            const size_t kb = rows * k::kv_tq_key_bytes_per_head(HD), vb = rows * k::kv_tq_value_bytes_per_head(HD);
+            x.ktq = dalloc<uint8_t>(kb);
+            x.vtq = dalloc<uint8_t>(vb);
+        } else if (q4) {
             const size_t bytes = rows * k::kv_q4_bytes_per_head(HD);
             x.k4 = dalloc<uint8_t>(bytes); x.v4 = dalloc<uint8_t>(bytes);
             x.hk4 = dalloc<uint8_t>(bytes); x.hv4 = dalloc<uint8_t>(bytes);
@@ -98,7 +105,22 @@ int main(int argc, char** argv) {
     }
     float *kcur0 = dalloc<float>((size_t) MT * NKV * HD), *kcur[2] = {dalloc<float>((size_t) MT * NKV * HD), dalloc<float>((size_t) MT * NKV * HD)};
     float* vcur = dalloc<float>((size_t) MT * NKV * HD);
-    float* vrot = q4 ? dalloc<float>((size_t) MT * NKV * HD) : nullptr;
+    float* vrot = (q4 || tq) ? dalloc<float>((size_t) MT * NKV * HD) : nullptr;
+    // The TurboQuant layer constants: the QJL matrix from its generator kernel, the codebook from the solver.
+    float* tq_S = nullptr;
+    k::TqLayerConsts tq_consts;
+    if (tq) {
+        std::vector<float> hS((size_t) HD * HD);
+        k::tq_qjl_matrix(hS.data(), HD, 20261213u);   // host-side generator; upload after
+        tq_S = dalloc<float>((size_t) HD * HD);
+        up(tq_S, hS);
+        k::TqCodebook cb;
+        k::tq_lloyd_max_codebook(HD, cb);
+        tq_consts.S = tq_S;
+        for (int i = 0; i < 4; ++i) tq_consts.centroids[i] = (float) cb.centroids[i];
+        for (int i = 0; i < 3; ++i) tq_consts.boundaries[i] = (float) cb.boundaries[i];
+        tq_consts.qjl_scale = k::tq_qjl_scale(HD);
+    }
     float* raw = dalloc<float>((size_t) MT * ID);
     float *knorm = dalloc<float>(HD), *iknorm = dalloc<float>(ID), *qnorm = dalloc<float>(HD), *iqnorm = dalloc<float>(ID);
     float* qfull = dalloc<float>((size_t) MT * NH * 2 * HD);
@@ -123,21 +145,27 @@ int main(int argc, char** argv) {
         const int32_t* pos_i = pos + MT * (NH + NKV);
         k::KvHostPools hp;
         if (q4) { hp.k_q4 = x.hk4; hp.v_q4 = x.hv4; }
-        else { hp.k_q = x.hkq; hp.v_q = x.hvq; hp.k_scale = x.hks; hp.v_scale = x.hvs; }
+        else if (!tq) { hp.k_q = x.hkq; hp.v_q = x.hvq; hp.k_scale = x.hks; hp.v_scale = x.hvs; }
         if (which == 0) {
             k::native_qsa_rms_norm_weighted(kc, knorm, kc, HD, n * NKV, 1e-6f, cs);
             k::native_rope_apply(kc, kc, n * NKV, HD, 64, sc, pos_k, cs);
             k::copy_from_mapped(x.snap, x.tail, TS, cs);
-            if (q4) {
+            if (q4 || tq) {
                 if (capture_rotation_input) {
                     ck(cudaStreamSynchronize(cs), "before K rotation");
                     k_before_rotation = down(kc, (size_t) n * NKV * HD);
                 }
                 k::fwht256_inplace_cuda(kc, n * NKV, cs);
                 k::fwht256_cuda(vcur, vrot, n * NKV, cs);
-                for (int t = 0; t < n; ++t)
-                    k::kv_append_q4_step(x.k4, x.v4, d_table, steps + t * k::kStepCount, kc + t * NKV * HD,
-                                         vrot + t * NKV * HD, s, cs, &hp, true);
+                if (tq) {
+                    for (int t = 0; t < n; ++t)
+                        k::kv_append_turboquant_step(x.ktq, x.vtq, d_table, steps + t * k::kStepCount,
+                                                     kc + t * NKV * HD, vrot + t * NKV * HD, s, tq_consts, cs);
+                } else {
+                    for (int t = 0; t < n; ++t)
+                        k::kv_append_q4_step(x.k4, x.v4, d_table, steps + t * k::kStepCount, kc + t * NKV * HD,
+                                             vrot + t * NKV * HD, s, cs, &hp, true);
+                }
             } else {
                 for (int t = 0; t < n; ++t)
                     k::kv_append_q8_step(x.kq, x.vq, x.ks, x.vs, d_table, steps + t * k::kStepCount, kc + t * NKV * HD,
@@ -151,7 +179,7 @@ int main(int argc, char** argv) {
                                  cudaMemcpyDeviceToDevice, cs), "split");
             k::native_qsa_rms_norm_weighted(qcur[0], qnorm, qcur[0], HD, n * NH, 1e-6f, cs);
             k::native_rope_apply(qcur[0], qcur[0], n * NH, HD, 64, sc, pos_q, cs);
-            if (q4) {
+            if (q4 || tq) {
                 if (capture_rotation_input) {
                     ck(cudaStreamSynchronize(cs), "before Q rotation");
                     q_before_rotation = down(qcur[0], (size_t) n * NH * HD);
@@ -165,6 +193,7 @@ int main(int argc, char** argv) {
             a.kcur = kc; a.vcur = vcur; a.pos_k = pos_k; a.k_norm = knorm; a.steps = steps;
             a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; a.page_table = d_table; a.host = hp;
             a.k_q4 = x.k4; a.v_q4 = x.v4; a.kv_fp4 = q4;
+            a.k_tq = x.ktq; a.v_tq = x.vtq; a.tq = tq_consts;
             a.idx_raw = raw; a.idx_k_norm = iknorm; a.tail = x.tail; a.dead = x.dead; a.pooled = x.pooled; a.pooled_stride = (int) ID;
             a.block_pos = x.bpos; a.tail_snap = x.snap; a.max_cells = max_cells; a.eps = 1e-6f;
             if (split) {   // the indexer part, then the K/V part
@@ -175,7 +204,7 @@ int main(int argc, char** argv) {
             k::qsa_dec_kv_post(a, n, s, sc, cs);
             k::QsaDecQPost b;
             b.q_full = qfull; b.qcur = qcur[1]; b.pos_q = pos_q; b.q_norm = qnorm; b.q_idx = qidx[1]; b.pos_i = pos_i;
-            b.idx_q_norm = iqnorm; b.eps = 1e-6f; b.rot = q4;
+            b.idx_q_norm = iqnorm; b.eps = 1e-6f; b.rot = q4 || tq;
             k::qsa_dec_q_post(b, n, s, sc, cs);
         }
     };
@@ -258,7 +287,11 @@ int main(int argc, char** argv) {
             const auto aa = down(a, count), bb = down(b, count);
             cmp(name, ndiff(aa.data(), bb.data(), count));
         };
-        if (q4) {
+        if (tq) {
+            const size_t kb = rows * k::kv_tq_key_bytes_per_head(HD), vb = rows * k::kv_tq_value_bytes_per_head(HD);
+            compare_pool("tq K", st[0].ktq, st[1].ktq, kb);
+            compare_pool("tq V", st[0].vtq, st[1].vtq, vb);
+        } else if (q4) {
             const size_t bytes = rows * k::kv_q4_bytes_per_head(HD);
             compare_pool("packed K", st[0].k4, st[1].k4, bytes);
             compare_pool("packed V", st[0].v4, st[1].v4, bytes);
@@ -301,8 +334,8 @@ int main(int argc, char** argv) {
         cmp("q_idx (last window)", ndiff(af.data(), bf.data(), af.size()));
     }
     if (bad) ++g_fail;
-    std::printf("%s: %d windows, %lld cells: %s\n", !q4 ? "int8" : "NVFP4", windows, (long long) p,
-                bad ? "FAIL" : "bitwise");
+    std::printf("%s: %d windows, %lld cells: %s\n", tq ? "TurboQuant" : (!q4 ? "int8" : "NVFP4"), windows,
+                (long long) p, bad ? "FAIL" : "bitwise");
     // microbench: a window of n rows at a block-completing position
     for (int n : {1, 2, 3, 4, 8}) {
         float ms[2] = {0, 0};
@@ -320,8 +353,10 @@ int main(int argc, char** argv) {
         }
         // Main input/output rows and both packed pools. Ignore indexer metadata and cached norm weights.
         const size_t row_bytes = NKV * HD * 4 * 3 + ID * 4 + NH * HD * 4 * 2 + IQ * ID * 4 * 2;
-        const size_t pool_bytes = q4 ? 4 * NKV * k::kv_q4_bytes_per_head(HD)
-                                     : 4 * NKV * (HD + HD / k::KV_Q8_GROUP * sizeof(uint16_t));
+        const size_t pool_bytes = tq
+                                      ? 2 * NKV * (k::kv_tq_key_bytes_per_head(HD) + k::kv_tq_value_bytes_per_head(HD))
+                                      : q4 ? 4 * NKV * k::kv_q4_bytes_per_head(HD)
+                                           : 4 * NKV * (HD + HD / k::KV_Q8_GROUP * sizeof(uint16_t));
         const double bytes = (double) n * (row_bytes + pool_bytes);
         std::printf("n %d: separate kernels %7.2f us | fused %6.2f us (%.1f GB/s) | %.2fx\n", n, 1e3 * ms[0] / iters,
                     1e3 * ms[1] / iters, bytes / (1e6 * ms[1] / iters), ms[0] / ms[1]);

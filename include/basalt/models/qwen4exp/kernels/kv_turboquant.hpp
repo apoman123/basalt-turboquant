@@ -39,18 +39,6 @@ struct TqCodebook {
     double mse_per_coord = 0.0;  ///< the converged Lloyd-Max cost, for tests and the docs
 };
 
-/// The per-layer TurboQuant constants. `S` is device-resident (head_dim x head_dim, row-major); the rest are
-/// passed by value - all constant across tokens, so a captured graph bakes nothing per-token.
-struct TqLayerConsts {
-    const float* S = nullptr;            ///< [head_dim * head_dim] QJL projection, i.i.d. N(0, 1)
-    float centroids[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float boundaries[3] = {0.0f, 0.0f, 0.0f};
-    float qjl_scale = 0.0f;              ///< sqrt(pi / 2) / head_dim: the QJL estimator's scale
-};
-
-/// The QJL estimator's scale for `head_dim`: sqrt(pi / 2) / head_dim.
-inline float tq_qjl_scale(int64_t head_dim) { return 1.2533141373155003f / (float) head_dim; }
-
 /// Solves the 2-bit Lloyd-Max codebook for `head_dim` by numerical integration of the sphere-coordinate
 /// marginal - the same method as the reference implementation; deterministic, and the test pins it against
 /// the reference's converged values.

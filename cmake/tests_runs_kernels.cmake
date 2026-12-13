@@ -649,6 +649,7 @@ target_link_libraries(qsa_dec_fused_parity PRIVATE model_qwen4exp_kernels ${_gpu
 basalt_gpu_test(NAME qsa_dec_fused_parity COMMAND qsa_dec_fused_parity 20)
 basalt_gpu_test(NAME qsa_dec_fused_fp4_parity COMMAND qsa_dec_fused_parity 20 0 1)
 basalt_gpu_test(NAME qsa_dec_fused_fp4_split_parity COMMAND qsa_dec_fused_parity 20 1 1)
+basalt_gpu_test(NAME qsa_dec_fused_tq_parity COMMAND qsa_dec_fused_parity 20 0 0 1)
 add_executable(qsa_seg_parity tests/models/qwen4exp/kernels/qsa_seg_parity.cpp)
 target_include_directories(qsa_seg_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_seg_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
@@ -725,6 +726,13 @@ add_executable(kv_turboquant_parity tests/models/qwen4exp/kernels/kv_turboquant_
 target_include_directories(kv_turboquant_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_turboquant_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_turboquant_parity COMMAND kv_turboquant_parity)
+# TurboQuant attention (KV_MODE 8): the decode step/batch forms and the causal-prefix prompt-fallback shape
+# against the host QJL score reference over the same pool bytes; page-geometry bitwise invariance; the mode 0
+# comparison on the same KV. (GPU, synthetic, no model.)
+add_executable(qsa_tq_attn_parity tests/models/qwen4exp/kernels/qsa_tq_attn_parity.cpp)
+target_include_directories(qsa_tq_attn_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(qsa_tq_attn_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME qsa_tq_attn_parity COMMAND qsa_tq_attn_parity)
 # Q4_0 block quantization used by K8V4 V versus a host reference (GPU, synthetic, no model).
 add_executable(kv_q4_parity tests/models/qwen4exp/kernels/kv_q4_parity.cpp)
 target_include_directories(kv_q4_parity PRIVATE ${_gpu_include_directories})

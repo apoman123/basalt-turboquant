@@ -271,6 +271,23 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
             kp[d] = kv[0];
             append_fp4_row(kv[0], d, pos, h, n_kv, page_size, a.page_table, a.k_q4, a.host.k_q4);
             append_fp4_row(kv[1], d, pos, h, n_kv, page_size, a.page_table, a.v_q4, a.host.v_q4);
+        } else if (a.k_tq != nullptr) {
+            // TurboQuant: both sides rotated above; the shared stage functions (kv_turboquant.cuh) pack the K
+            // row (2-bit codes, QJL signs, the two norms) and the V groups, the same bits the standalone
+            // append's - their explicit IEEE ops hold under this file's fast math. Mode 0: no host copy.
+            float kv[] = {y, v};
+            fwht_row(kv, row, d);
+            kp[d] = kv[0];
+            row[d] = kv[0];
+            row[HD + d] = kv[1];
+            __syncthreads();
+            const long long blk = pos / page_size;
+            const long long page = (long long) __ldg(a.page_table + blk);
+            if (page >= 0) {
+                const long long rowp = (page * n_kv + h) * page_size + (pos % page_size);
+                tq_quant_key_stage(row, a.k_tq + (uint64_t) rowp * tq_key_bytes(HD), a.tq, HD);
+                tq_quant_value_stage(row + HD, a.v_tq + (uint64_t) rowp * tq_value_bytes(HD), HD);
+            }
         } else if (KV8) {
             kp[d] = y;
             append_q8_row(y, d, pos, h, n_kv, page_size, a.page_table, a.k_q, a.k_scale, a.host.k_q,
@@ -345,6 +362,7 @@ __global__ void __launch_bounds__(THREADS) kv_post_kernel(QsaDecKvPost a, int n,
 __device__ __forceinline__ void take_slot(QsaDecKvPost& a, const QsaSegSlot& sl) {
     a.k_q = sl.k_q; a.v_q = sl.v_q; a.k_scale = sl.k_scale; a.v_scale = sl.v_scale;
     a.k_q80 = sl.k_q80; a.v_q51 = sl.v_q51;
+    a.k_tq = sl.k_tq; a.v_tq = sl.v_tq; a.tq = sl.tq;
     a.k_q4 = sl.k_q4; a.v_q4 = sl.v_q4; a.kv_fp4 = sl.kv_fp4;   // the row's slot's own 4-bit pools, over the args'
     a.k_pool = sl.k_pool; a.v_pool = sl.v_pool; a.page_table = sl.page_table;
     a.host = sl.host; a.tail = sl.tail; a.dead = sl.dead; a.pooled = sl.pooled; a.block_pos = sl.block_pos;

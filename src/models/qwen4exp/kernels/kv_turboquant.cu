@@ -149,8 +149,6 @@ void tq_qjl_matrix(float* S, int64_t d, uint32_t seed) {
 
 namespace {
 
-constexpr int kTqMaxHeadDim = 512;  ///< the staged shared arrays are sized for this
-
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -165,109 +163,6 @@ void validate(const QsaShapes& s, const char* what) {
                                      "%d",
                            what, (long long) s.head_dim, TQ_BLOCK, kTqMaxHeadDim);
         std::exit(1);
-    }
-}
-
-/// The warp-wide sum through xor shuffles; every lane ends with the total.
-__device__ __forceinline__ float tq_warp_sum(float v) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-}
-
-/// This warp computes the rows `warp, warp + warps, ...` of S*v (S row-major d x d): lane l accumulates the
-/// columns l, l+32, ..., the warp reduction combines them, lane 0 stores each row's value to `out`.
-__device__ void tq_s_matvec_warp(const float* __restrict__ S, const float* __restrict__ v, float* __restrict__ out,
-                                 int d, int warp, int warps, int lane) {
-    for (int row = warp; row < d; row += warps) {
-        const float* srow = S + (long long) row * d;
-        float acc = 0.0f;
-        for (int j = lane; j < d; j += 32) acc = fmaf(__ldg(srow + j), v[j], acc);
-        acc = tq_warp_sum(acc);
-        if (lane == 0) out[row] = acc;
-    }
-}
-
-/// The K stage: one block quantizes one (token, head) rotated key row - norm, 2-bit codes, residual, the QJL
-/// signs of S*r, and the packed row (codes, signs, the two fp16 norms).
-__device__ void tq_quant_key_stage(const float* __restrict__ krow, uint8_t* __restrict__ row_out,
-                                   const TqLayerConsts& consts, int head_dim) {
-    __shared__ float red[8];
-    __shared__ float bcast[2];
-    __shared__ int codes_sh[kTqMaxHeadDim];
-    __shared__ float r_sh[kTqMaxHeadDim];
-    __shared__ float sv_sh[kTqMaxHeadDim];
-    const int tid = threadIdx.x, nthreads = blockDim.x;
-    const int warp = tid >> 5, lane = tid & 31;
-    const int nwarps = nthreads >> 5;
-
-    float local = 0.0f;
-    for (int j = tid; j < head_dim; j += nthreads) local = fmaf(krow[j], krow[j], local);
-    local = tq_warp_sum(local);
-    if (lane == 0) red[warp] = local;
-    __syncthreads();
-    if (tid == 0) {
-        float s = 0.0f;
-        for (int w = 0; w < nwarps; ++w) s += red[w];
-        bcast[0] = sqrtf(s);
-    }
-    __syncthreads();
-    const float norm = bcast[0];
-
-    for (int j = tid; j < head_dim; j += nthreads) {
-        const float x = krow[j];
-        const int code = tq_code_of(x / norm, consts.boundaries);
-        codes_sh[j] = code;
-        // Explicit IEEE ops (no contraction): the host reference reproduces these bit for bit.
-        const float kh = __fmul_rn(norm, consts.centroids[code]);
-        r_sh[j] = __fsub_rn(x, kh);
-    }
-    __syncthreads();
-
-    float local2 = 0.0f;
-    for (int j = tid; j < head_dim; j += nthreads) local2 = fmaf(r_sh[j], r_sh[j], local2);
-    local2 = tq_warp_sum(local2);
-    if (lane == 0) red[warp] = local2;
-    __syncthreads();
-    if (tid == 0) {
-        float s = 0.0f;
-        for (int w = 0; w < nwarps; ++w) s += red[w];
-        bcast[1] = sqrtf(s);
-    }
-    __syncthreads();
-    const float res_norm = bcast[1];
-
-    tq_s_matvec_warp(consts.S, r_sh, sv_sh, head_dim, warp, nwarps, lane);
-    __syncthreads();
-
-    for (int b = tid; b < head_dim / 4; b += nthreads) {
-        row_out[b] = (uint8_t) ((codes_sh[4 * b] & 3) | ((codes_sh[4 * b + 1] & 3) << 2) |
-                                ((codes_sh[4 * b + 2] & 3) << 4) | ((codes_sh[4 * b + 3] & 3) << 6));
-    }
-    for (int b = tid; b < head_dim / 8; b += nthreads) {
-        uint32_t byte = 0;
-        for (int i = 0; i < 8; ++i) byte |= (uint32_t) (sv_sh[8 * b + i] >= 0.0f ? 1 : 0) << i;
-        row_out[head_dim / 4 + b] = (uint8_t) byte;
-    }
-    if (tid == 0) {
-        uint16_t* norms = reinterpret_cast<uint16_t*>(row_out + (uint64_t) (head_dim / 4 + head_dim / 8));
-        norms[0] = f16_from_f32(norm);
-        norms[1] = f16_from_f32(res_norm);
-    }
-}
-
-/// The V stage: one warp per 32-value group, as kv_k8v5.cuh's Q5_1 lane but with 15 levels and 2 codes per
-/// byte. The group's d and m go down as one fp32-width store from lane 0.
-__device__ void tq_quant_value_stage(const float* __restrict__ vrow, uint8_t* __restrict__ row_out, int head_dim) {
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5, lane = tid & 31;
-    const int nwarps = blockDim.x >> 5;
-    for (int g = warp; g * TQ_BLOCK < head_dim; g += nwarps) {
-        uint16_t d, m;
-        const uint8_t byte = tq_v4_lane(vrow[g * TQ_BLOCK + lane], d, m);
-        uint8_t* grp = row_out + (uint64_t) g * sizeof(tq_v_group);
-        if (lane == 0) reinterpret_cast<uint32_t*>(grp)[0] = (uint32_t) d | ((uint32_t) m << 16);
-        if ((lane & 1) == 0) grp[4 + lane / 2] = byte;
     }
 }
 
