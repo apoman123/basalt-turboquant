@@ -285,8 +285,9 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
             const long long page = (long long) __ldg(a.page_table + blk);
             if (page >= 0) {
                 const long long rowp = (page * n_kv + h) * page_size + (pos % page_size);
-                tq_quant_key_stage(row, a.k_tq + (uint64_t) rowp * tq_key_bytes(HD), a.tq, HD);
-                tq_quant_value_stage(row + HD, a.v_tq + (uint64_t) rowp * tq_value_bytes(HD), HD);
+                tq_quant_key_stage(row, a.k_tq + (uint64_t) rowp * tq_key_bytes(HD, a.tq.k_bits), a.tq, HD);
+                tq_quant_value_stage(row + HD, a.v_tq + (uint64_t) rowp * tq_value_bytes(HD, a.tq.v_bits), HD,
+                                     a.tq.v_bits);
             }
         } else if (KV8) {
             kp[d] = y;

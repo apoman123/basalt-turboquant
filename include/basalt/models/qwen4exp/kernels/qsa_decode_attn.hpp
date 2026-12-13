@@ -34,7 +34,9 @@ struct QsaAttnPools {
     const uint8_t* k_tq = nullptr;      ///< TurboQuant K rows [page][kv_head][page_size][kv_tq_key_bytes(head_dim)]
     const uint8_t* v_tq = nullptr;      ///< TurboQuant V rows, same layout
     const float* tq_S = nullptr;        ///< [head_dim * head_dim] TurboQuant QJL projection, row-major (mode 8)
-    float tq_centroids[4] = {0.0f, 0.0f, 0.0f, 0.0f};  ///< TurboQuant 2-bit K codebook centroids (mode 8)
+    float tq_centroids[256] = {};       ///< TurboQuant K codebook centroids (mode 8), 1 << k_bits live entries
+    int k_bits = 2;                     ///< TurboQuant K codebook width in bits (1, 2, 3, 4 or 8)
+    int v_bits = 4;                     ///< TurboQuant V scalar width in bits (1, 2, 3, 4 or 8)
     const int32_t* page_table = nullptr;
     bool kv_fp4 = false;                ///< when k_q4/v_q4 are non-null: NVFP4 (E2M1 + E4M3/16)
 };

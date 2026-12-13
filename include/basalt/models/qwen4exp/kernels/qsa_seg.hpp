@@ -60,7 +60,8 @@ struct QsaSegSlot {
         p.k_pool = k_pool; p.v_pool = v_pool; p.k_q = k_q; p.v_q = v_q; p.k_scale = k_scale; p.v_scale = v_scale;
         p.k_q80 = k_q80; p.v_q51 = v_q51;
         p.k_tq = k_tq; p.v_tq = v_tq; p.tq_S = tq.S;
-        for (int i = 0; i < 4; ++i) p.tq_centroids[i] = tq.centroids[i];
+        p.k_bits = tq.k_bits; p.v_bits = tq.v_bits;
+        for (int i = 0; i < 256; ++i) p.tq_centroids[i] = tq.centroids[i];
         p.k_q4 = k_q4; p.v_q4 = v_q4; p.kv_fp4 = kv_fp4;
         p.page_table = page_table;
         return p;

@@ -352,6 +352,8 @@ bool qsa_kv_k8v5();
 /// asymmetric 4-bit groups - 520 B per cell. Not with --kv-resident or a ring.
 void qsa_set_kv_turboquant(bool enabled);
 bool qsa_kv_turboquant();
+/// TurboQuant K/V codebook widths in bits (each 1, 2, 3, 4 or 8); defaults 2 (K) and 4 (V). Set before state init.
+void qsa_set_kv_turboquant_bits(int k_bits, int v_bits);
 /// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvK8V5 /
 /// kKvTurboQuant).
 inline int qsa_kv_format(const QsaState& st) {

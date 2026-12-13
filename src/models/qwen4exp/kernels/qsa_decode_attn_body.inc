@@ -174,13 +174,14 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
         // the QJL part against the sketch, each scaled by the row's stored fp16 norms; the codes and sign
         // bits come from the K row. Same warp-per-cell structure as the exact paths.
         const float kTqQjlScale = kTqQjlScaleNum / HD;
+        const int kcode = HD * p.k_bits / 8;   // K code bytes per row at the configured width
         for (int c = warp; c < CHUNK; c += WARPS) {
             if (c >= n_here || srow[c] < 0) {
                 if (lane < G) sp[lane][c] = -FLT_MAX;
                 continue;
             }
-            const uint8_t* krow = p.k_tq + (uint64_t) srow[c] * tq_key_bytes(HD);
-            const uint16_t* np = reinterpret_cast<const uint16_t*>(krow + HD / 4 + HD / 8);
+            const uint8_t* krow = p.k_tq + (uint64_t) srow[c] * tq_key_bytes(HD, p.k_bits);
+            const uint16_t* np = reinterpret_cast<const uint16_t*>(krow + kcode + HD / 8);
             const float norm = f32_from_f16(__ldg(np));
             const float qjl = kTqQjlScale * f32_from_f16(__ldg(np + 1));
             for (int h = 0; h < G; ++h) {
@@ -188,9 +189,9 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     const int d = lane * 8 + j;
-                    const int code = (krow[d / 4] >> (2 * (d % 4))) & 3;
+                    const int code = tq_code_at_bits(krow, d, p.k_bits);
                     dm = fmaf(p.tq_centroids[code], sq[h][d], dm);
-                    const float sgn = ((krow[HD / 4 + d / 8] >> (d % 8)) & 1) ? 1.0f : -1.0f;
+                    const float sgn = ((krow[kcode + d / 8] >> (d % 8)) & 1) ? 1.0f : -1.0f;
                     ds = fmaf(sgn, sqsk[h][d], ds);
                 }
                 dm = warp_sum(dm);
@@ -253,12 +254,10 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
             const int e = t % K8V5_BLOCK;
             const int code = ((blk->qs[e & 15] >> (e < 16 ? 0 : 4)) & 15) | (int) ((qh >> e) & 1u) << 4;
             v = d * (float) code + m;
-        } else if constexpr (KV_MODE == 8) {   // TurboQuant: V from 4-bit groups (fp16 d and m per 32), rotated
-            const tq_v_group* grp = reinterpret_cast<const tq_v_group*>(
-                                        p.v_tq + (uint64_t) srow[c] * tq_value_bytes(HD)) + t / TQ_BLOCK;
-            const int e = t % TQ_BLOCK;
-            const int code = (grp->codes[e / 2] >> (4 * (e % 2))) & 15;
-            v = f32_from_f16(grp->d) * (float) code + f32_from_f16(grp->m);
+        } else if constexpr (KV_MODE == 8) {   // TurboQuant: V from v_bits-bit scalar groups (fp16 d and m per 32), rotated
+            const uint8_t* grp = p.v_tq + (uint64_t) srow[c] * tq_value_bytes(HD, p.v_bits)
+                                 + (t / TQ_BLOCK) * tq_v_group_bytes(p.v_bits);
+            v = tq_v_value_at(grp, t % TQ_BLOCK, p.v_bits);
         } else if constexpr (KV_MODE == 4) {   // NVFP4 (E2M1 + E4M3/16), rotated
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
             const int b = t / QK4_0;
