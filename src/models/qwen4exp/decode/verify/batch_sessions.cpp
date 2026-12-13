@@ -1,6 +1,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
+#include "segment_slot.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/on_device.hpp"
@@ -151,16 +152,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             std::vector<QsaSegSlot> hs((size_t) S);
             for (int64_t i = 0; i < S; ++i) {
                 const QsaState& st = slots[(size_t) i]->qsa_states[qi];
-                QsaSegSlot& e = hs[(size_t) i];
-                e.k_pool = st.k_pool; e.v_pool = st.v_pool; e.k_q = st.k_q; e.v_q = st.v_q;
-                e.k_scale = st.k_scale; e.v_scale = st.v_scale; e.k_q80 = st.k_q80; e.v_q51 = st.v_q51;
-                e.page_table = st.page_table; e.host = st.host;
-                e.k_q4 = st.k_q4; e.v_q4 = st.v_q4; e.kv_fp4 = st.kv_fp4;   // null unless the pools are 4-bit
-                if (st.kv_mode == 1) e.map = st.map;   // a resident slot keeps the null map the resolve skips
-                e.tail = st.idx_tail; e.dead = st.idx_dead; e.pooled = st.idx_pooled;
-                e.tail_snap = tail_snap_b_ + ((size_t) i * nQ + qi) * TS;
-                e.block_pos = st.idx_block_pos; e.max_cells = (int32_t) st.max_cells;
-                e.pooled_stride = (int32_t) st.idx_pooled_stride;
+                hs[(size_t) i] = qsa_segment_slot(st, tail_snap_b_ + ((size_t) i * nQ + qi) * TS);
             }
             basalt::core::device_copy(dev, hs.data(), (size_t) S * sizeof(QsaSegSlot), cudaMemcpyHostToDevice);
             d_qslots_[(size_t) qi] = dev;

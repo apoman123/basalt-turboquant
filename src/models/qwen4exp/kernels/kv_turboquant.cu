@@ -20,9 +20,11 @@
 namespace basalt::kernels {
 namespace {
 
+constexpr double kPi = 3.14159265358979323846;
+
 /// Log of the normalization constant of the sphere-coordinate marginal at d.
 double beta_log_norm(int64_t d) {
-    return std::lgamma(d / 2.0) - 0.5 * std::log(M_PI) - std::lgamma((d - 1) / 2.0);
+    return std::lgamma(d / 2.0) - 0.5 * std::log(kPi) - std::lgamma((d - 1) / 2.0);
 }
 
 /// The sphere-coordinate marginal at d: f(x) proportional to (1 - x^2)^((d - 3) / 2) on [-1, 1], normalized.
@@ -143,7 +145,7 @@ void tq_qjl_matrix(float* S, int64_t d, uint32_t seed) {
         while (u1 <= 0.0) u1 = u01(rng);  // Box-Muller needs u1 in (0, 1]
         const double u2 = u01(rng);
         const double r = std::sqrt(-2.0 * std::log(u1));
-        const double theta = 2.0 * M_PI * u2;
+        const double theta = 2.0 * kPi * u2;
         S[i++] = (float) (r * std::cos(theta));
         if (i < total) S[i++] = (float) (r * std::sin(theta));
     }

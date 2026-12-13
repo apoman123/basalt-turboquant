@@ -24,6 +24,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "models/qwen4exp/cli/options.hpp"
+#include "models/qwen4exp/decode/verify/segment_slot.hpp"
 
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
@@ -161,6 +162,13 @@ void test_pools_binding() {
               pools.page_table == st.page_table;
     for (int i = 0; i < 4 && ok; ++i) ok = pools.tq_centroids[i] == st.tq.centroids[i];
     report(5, "qsa_attn_pools binds the mode-8 pools, the projection and the centroids", ok);
+    const auto slot = basalt::core::verify_detail::qsa_segment_slot(st, dummy<float>());
+    const auto segmented = slot.pools();
+    bool slot_ok = slot.k_tq == st.k_tq && slot.v_tq == st.v_tq && slot.tq.S == st.tq.S &&
+                   slot.tail_snap == dummy<float>() && segmented.page_table == st.page_table &&
+                   segmented.k_tq == pools.k_tq && segmented.v_tq == pools.v_tq && segmented.tq_S == pools.tq_S;
+    for (int i = 0; i < 4; ++i) slot_ok = slot_ok && segmented.tq_centroids[i] == st.tq.centroids[i];
+    report(5, "production segment-slot binding preserves TurboQuant pools and constants", slot_ok);
 }
 
 /// Checks opt-in selection and the streaming incompatibility.
