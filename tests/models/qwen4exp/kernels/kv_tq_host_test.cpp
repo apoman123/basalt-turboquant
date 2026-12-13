@@ -23,6 +23,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "models/qwen4exp/cli/options.hpp"
 #include "models/qwen4exp/decode/verify/segment_slot.hpp"
 
@@ -134,6 +135,24 @@ void test_attention_refusals() {
     });
 }
 
+/// Checks that every compiled shape accepts an empty segmented attention call without launching.
+void test_empty_segmented_dispatch() {
+    using basalt::models::qwen4exp::active_shape;
+    using basalt::models::qwen4exp::active_shape_index_ref;
+    using basalt::models::qwen4exp::kShapeCount;
+    const int saved = active_shape_index_ref();
+    for (int index = 0; index < kShapeCount; ++index) {
+        active_shape_index_ref() = index;
+        auto shape = basalt::kernels::qsa_real_shapes();
+        shape.n_head = active_shape().heads;
+        shape.idx_dim = active_shape().idx_dim;
+        basalt::kernels::qsa_decode_attn_seg_tq(nullptr, basalt::kernels::QsaSegTable{}, nullptr, nullptr,
+                                               0, shape, nullptr, nullptr, 0, nullptr);
+    }
+    active_shape_index_ref() = saved;
+    report(3, "empty segmented attention returns for every compiled geometry", active_shape_index_ref() == saved);
+}
+
 /// Checks that TurboQuant selects the QJL-capable prompt fallback.
 void test_prompt_refusal() {
     basalt::kernels::QsaAttnPools pools;
@@ -217,6 +236,7 @@ int main(int argc, char** argv) {
     test_append_refusal();
     test_attention_refusals();
     if (g_child_case >= 0) return 2;
+    test_empty_segmented_dispatch();
     test_prompt_refusal();
     test_pools_binding();
     test_cli_validators();
