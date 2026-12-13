@@ -10,6 +10,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_turboquant.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 
 #include <cuda_runtime.h>
@@ -68,11 +69,14 @@ std::vector<Arr> arrays(const QsaState& st, const ModelGeometry& g) {
     const uint64_t q4 = pr * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     const uint64_t k80 = pr * basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim);
     const uint64_t q51 = pr * basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim);
+    const uint64_t tqk = pr * basalt::kernels::kv_tq_key_bytes_per_head(s.head_dim);
+    const uint64_t tqv = pr * basalt::kernels::kv_tq_value_bytes_per_head(s.head_dim);
     const bool h = st.kv_mode == 1;
     const uint64_t mul = (!h && st.page_mul > 1 && st.kv_group != nullptr) ? (uint64_t) st.page_mul : 1;
     std::vector<Arr> v;
     if (st.kv_hybrid) v = {{st.k_q, code, 0, 0}, {st.k_scale, scale, 0, 0}, {st.v_q4, q4, 0, 0}};
     else if (st.kv_k8v5) v = {{st.k_q80, k80, 0, 0}, {st.v_q51, q51, 0, 0}};
+    else if (st.kv_tq) v = {{st.k_tq, tqk, 0, 0}, {st.v_tq, tqv, 0, 0}};
     else if (st.kv_q4) v = {{h ? st.host.k_q4 : st.k_q4, q4, 0, 0}, {h ? st.host.v_q4 : st.v_q4, q4, 0, 0}};
     else if (st.kv_int8)
         v = {{h ? st.host.k_q : st.k_q, code, 0, 0}, {h ? st.host.v_q : st.v_q, code, 0, 0},
@@ -102,11 +106,12 @@ bool range_is(const std::vector<uint8_t>& got, const std::vector<uint8_t>& want,
 }
 
 void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, bool streamed = false,
-                bool elastic = false, bool k8v5 = false, bool use_2d = true) {
+                bool elastic = false, bool k8v5 = false, bool use_2d = true, bool tq = false) {
     qsa_set_kv_int8(int8);
     qsa_set_kv_fp4(q4);
     qsa_set_kv_hybrid(hybrid);
     qsa_set_kv_k8v5(k8v5);
+    qsa_set_kv_turboquant(tq);
     const ModelGeometry g;
     // cell bounds mid-page and mid-block; a streamed session needs more cells than it keeps in VRAM
     const int64_t K = 10, cells = streamed ? qsa_kv_resident_min() + 3000 : 2600, lb = 37, a0 = 1001, c1 = 2302;
@@ -274,6 +279,7 @@ int main() {
         run_format("nvfp4", false, true, false, dev, false, true);
         run_format("hybrid K8V4", false, false, true, dev, false, true);
         run_format("K8V5", false, false, false, dev, false, true, true);
+        run_format("turboquant", false, false, false, dev, false, true, false, true, true);
         run_format("int8", true, false, false, dev, false, true, false, false);
         if (n < 2) break;
     }

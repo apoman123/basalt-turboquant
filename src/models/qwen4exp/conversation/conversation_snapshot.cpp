@@ -3,6 +3,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_turboquant.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "conversation_checked.hpp"
 #include <cuda_runtime.h>
@@ -38,27 +39,34 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
         error = "conversation snapshot: K8V5 requires an identity layout and distinct format flags";
         return false;
     }
+    if (st.kv_tq && (st.kv_mode != 0 || st.kv_q4 || st.kv_int8 || st.kv_hybrid || st.kv_k8v5)) {
+        error = "conversation snapshot: TurboQuant requires an identity layout and distinct format flags";
+        return false;
+    }
     const auto s = basalt::kernels::qsa_real_shapes();
     const bool int8_keys = st.kv_int8 || st.kv_hybrid;
     if (g.n_head_kv <= 0 || g.head_dim <= 0 || g.head_dim > INT32_MAX || g.idx_key_dim <= 0 ||
-        (st.kv_q4 && g.head_dim % 32) || (st.kv_k8v5 && g.head_dim % 32) ||
+        (st.kv_q4 && g.head_dim % 32) || (st.kv_k8v5 && g.head_dim % 32) || (st.kv_tq && g.head_dim % 32) ||
         (int8_keys && !st.kv_q4 && g.head_dim % 64)) {
         error = "conversation snapshot: invalid K/V geometry";
         return false;
     }
     const int64_t cells = ((upto + s.page_size - 1) / s.page_size) * s.page_size;
     const size_t per = st.kv_k8v5 ? (size_t) basalt::kernels::kv_k8v5_key_bytes_per_head(g.head_dim)
+                      : st.kv_tq ? (size_t) basalt::kernels::kv_tq_key_bytes_per_head(g.head_dim)
                       : st.kv_q4 ? (size_t) basalt::kernels::kv_q4_bytes_per_head((int) g.head_dim)
                                  : (size_t) g.head_dim * (int8_keys ? 1 : 2);
     // Include the moving spare row, not only completed blocks. The checkpoint
     // restore reconstructs that row when rewinding to an earlier prefix.
     const int64_t pooled = index && upto > 0 ? upto / s.idx_block + 1 : 0;
-    // Format 3 identifies snapshot K8V4 only; never pass it to the block movers.  Rotated INT8 K/V
-    // (KV_ROT=1) is another format too (+16): its bytes mean nothing to a state that does not rotate, so a
-    // snapshot or prompt checkpoint taken with the rotation never restores into one without it, nor the reverse.
-    // (NVFP4 is always rotated: nothing to tell apart; without the rotation the format is the one it always was.)
-    const int rotated = st.kv_rot && !st.kv_q4 && !st.kv_hybrid && !st.kv_k8v5 ? 16 : 0;
-    l = {(st.kv_k8v5 ? 5 : st.kv_hybrid ? 3 : st.kv_fp4 ? 4 : qsa_kv_format(st)) + rotated,
+    // Format 3 identifies snapshot K8V4 only; never pass it to the block movers.  Format 6 is TurboQuant's
+    // (2-bit K codes + QJL signs, 4-bit V).  Rotated INT8 K/V (KV_ROT=1) is another format too (+16): its bytes mean
+    // nothing to a state that does not rotate, so a snapshot or prompt checkpoint taken with the rotation never
+    // restores into one without it, nor the reverse.  (NVFP4 is always rotated: nothing to tell apart; K8V5 and
+    // TurboQuant store rotated pools and unrotate in attention: nothing to tell apart either; without the rotation
+    // the format is the one it always was.)
+    const int rotated = st.kv_rot && !st.kv_q4 && !st.kv_hybrid && !st.kv_k8v5 && !st.kv_tq ? 16 : 0;
+    l = {(st.kv_tq ? 6 : st.kv_k8v5 ? 5 : st.kv_hybrid ? 3 : st.kv_fp4 ? 4 : qsa_kv_format(st)) + rotated,
          cells, pooled, s.page_size, 0, 0, 0, 0, 0};
     using conversation_detail::product;
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
@@ -84,6 +92,13 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
             return false;
         }
         l.value_scales = 0;
+    } else if (st.kv_tq) {
+        if (!product(l.value_data, {(uint64_t) cells, (uint64_t) g.n_head_kv,
+                                   basalt::kernels::kv_tq_value_bytes_per_head(g.head_dim)})) {
+            error = "conversation snapshot: TurboQuant V byte count overflow";
+            return false;
+        }
+        l.value_scales = 0;
     }
     return true;
 }
@@ -93,6 +108,7 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
     if (st.kv_hybrid) return {st.k_q, st.v_q4, st.k_scale, nullptr, st.idx_pooled};
     if (st.kv_k8v5)
         return {host ? st.host.k_q80 : st.k_q80, host ? st.host.v_q51 : st.v_q51, nullptr, nullptr, st.idx_pooled};
+    if (st.kv_tq) return {st.k_tq, st.v_tq, nullptr, nullptr, st.idx_pooled};   // mode 0 only: no host pool
     if (st.kv_q4)
         return {host ? st.host.k_q4 : st.k_q4, host ? st.host.v_q4 : st.v_q4, nullptr, nullptr, st.idx_pooled};
     if (st.kv_int8)

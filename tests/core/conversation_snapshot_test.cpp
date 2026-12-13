@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_turboquant.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 #include <cuda_runtime.h>
@@ -56,6 +57,7 @@ struct Fixture {
         auto& st = state;
         st.kv_mode = mode; st.kv_int8 = fmt==kKvInt8; st.kv_q4 = fmt==kKvQ4; st.kv_fp4 = fmt==kKvQ4; st.kv_hybrid = fmt==3;
         st.kv_k8v5 = fmt==5;
+        st.kv_tq = fmt==6;
         st.n_pages = 24; st.n_slots = mode ? 4 : st.n_pages;
         st.max_cells = st.n_pages * 4; st.idx_pooled_rows = mode==2 ? 2 : st.max_cells/4+2;
         const size_t per = fmt==kKvQ4 ? kv_q4_bytes_per_head((int)g.head_dim) : g.head_dim*((st.kv_int8 || st.kv_hybrid) ? 1:2);
@@ -72,6 +74,11 @@ struct Fixture {
                      (size_t)st.idx_pooled_rows*g.idx_key_dim*4};
             alloc(st.k_q80,sizes[0]); alloc(st.v_q51,sizes[1]);
             sources[0]=st.k_q80; sources[1]=st.v_q51;
+        } else if (fmt==6) {
+            sizes = {rows*kv_tq_key_bytes_per_head(g.head_dim), rows*kv_tq_value_bytes_per_head(g.head_dim), 0, 0,
+                     (size_t)st.idx_pooled_rows*g.idx_key_dim*4};
+            alloc(st.k_tq,sizes[0]); alloc(st.v_tq,sizes[1]);
+            sources[0]=st.k_tq; sources[1]=st.v_tq;
         } else if (fmt==kKvQ4) {
             alloc(st.k_q4,slot_rows*per); alloc(st.v_q4,slot_rows*per);
             if (mode) {alloc(st.host.k_q4,sizes[0],true); alloc(st.host.v_q4,sizes[1],true);}
@@ -284,7 +291,7 @@ void grouped_streams(bool int8) {
 }
 
 void full_session(int fmt, int mode, int experts) {
-    Fixture main(fmt,mode), draft((fmt==3||fmt==5)?kKvInt8:fmt,2);
+    Fixture main(fmt,mode), draft((fmt==3||fmt==5||fmt==6)?kKvInt8:fmt,2);
     auto& g=main.g;
     g.n_layers=4; g.n_expert=experts;
     g.ssm_state_size=2; g.ssm_v_heads=2; g.ssm_conv_channels=8;
@@ -522,10 +529,10 @@ int main() {
     ring_pages();
     grouped_streams(false);
     grouped_streams(true);
-    for (int fmt : std::array<int,5>{kKvF16,kKvInt8,kKvQ4,3,5}) for (int mode : {0,1,2}) {
-        if ((fmt==3 || fmt==5) && mode!=0) continue;
+    for (int fmt : std::array<int,6>{kKvF16,kKvInt8,kKvQ4,3,5,6}) for (int mode : {0,1,2}) {
+        if ((fmt==3 || fmt==5 || fmt==6) && mode!=0) continue;
         Fixture f(fmt,mode);
-        if (fmt==3 || fmt==5) {
+        if (fmt==3 || fmt==5 || fmt==6) {
             std::string err;
             ConversationKv invalid;
             for (int unsupported : {1,2}) {
@@ -617,6 +624,7 @@ int main() {
     for (int experts : {256,512}) {
         full_session(3,0,experts);
         full_session(5,0,experts);
+        full_session(6,0,experts);
     }
     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
 }
