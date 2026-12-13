@@ -147,6 +147,16 @@ std::optional<int> validate_kv_streaming(const Options& o) {
                            o.kv.c_str());
         return 2;
     }
+    if (o.kv == "turboquant" && o.tq_k_bits != 1 && o.tq_k_bits != 2 && o.tq_k_bits != 3 && o.tq_k_bits != 4
+        && o.tq_k_bits != 8) {
+        basalt::log::error("basalt generate", "--tq-k-bits must be 1, 2, 3, 4 or 8");
+        return 2;
+    }
+    if (o.kv == "turboquant" && o.tq_v_bits != 1 && o.tq_v_bits != 2 && o.tq_v_bits != 3 && o.tq_v_bits != 4
+        && o.tq_v_bits != 8) {
+        basalt::log::error("basalt generate", "--tq-v-bits must be 1, 2, 3, 4 or 8");
+        return 2;
+    }
     return std::nullopt;
 }
 

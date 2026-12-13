@@ -43,6 +43,11 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
         error = "conversation snapshot: TurboQuant requires an identity layout and distinct format flags";
         return false;
     }
+    if (st.kv_tq && (st.tq.k_bits != 2 || st.tq.v_bits != 4)) {
+        error = "conversation snapshot: TurboQuant snapshots require the default 2/4 K/V widths; non-default "
+                "--tq-k-bits/--tq-v-bits are not yet supported for snapshot persistence";
+        return false;
+    }
     const auto s = basalt::kernels::qsa_real_shapes();
     const bool int8_keys = st.kv_int8 || st.kv_hybrid;
     if (g.n_head_kv <= 0 || g.head_dim <= 0 || g.head_dim > INT32_MAX || g.idx_key_dim <= 0 ||

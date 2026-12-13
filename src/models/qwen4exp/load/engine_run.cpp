@@ -269,7 +269,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::qsa_set_kv_fp4(o.kv == "nvfp4");
     basalt::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     basalt::core::qsa_set_kv_k8v5(o.kv == "k8v5");     // K8V5: rotated Q8_0 K + rotated Q5_1 V, 928 B/cell
-    basalt::core::qsa_set_kv_turboquant(o.kv == "turboquant");   // TurboQuant: 2-bit Lloyd-Max K + QJL signs, 4-bit V, 520 B/cell
+    basalt::core::qsa_set_kv_turboquant(o.kv == "turboquant");   // TurboQuant: Lloyd-Max K + QJL signs, scalar V
+    basalt::core::qsa_set_kv_turboquant_bits(o.tq_k_bits, o.tq_v_bits);   // --tq-k-bits / --tq-v-bits (1/2/3/4/8)
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     basalt::core::qsa_set_kv_resident(o.kv_resident);
     const bool no_spec = cli::normalize_speculation_options(o);

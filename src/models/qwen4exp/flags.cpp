@@ -80,6 +80,8 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::short_read: o.short_read = value.number; break;
     case Flag::drafter: o.drafter = text; break;
     case Flag::dmtp_weights: o.dmtp_weights = text; break;
+    case Flag::tq_k_bits: o.tq_k_bits = (int) value.number; break;
+    case Flag::tq_v_bits: o.tq_v_bits = (int) value.number; break;
     case Flag::mtp_max_t: o.mtp_max_t = (int) value.number; break;
     case Flag::control_vector: o.cvec_files.push_back({text, 1.0f}); break;
     case Flag::control_vector_scaled: {

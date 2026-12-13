@@ -31,6 +31,8 @@
 "                       all of it in VRAM. A context of N cells or fewer is not streamed.\n"
 "                       The dense stack: each attention layer keeps its first N cells in VRAM and\n"
 "                       the rest in pinned RAM, read over the bus by every decoded token (no minimum)\n"
+"  --tq-k-bits N        TurboQuant K codebook width in bits (1, 2, 3, 4 or 8): the rotated K codes use 1 << N Lloyd-Max centroids plus one QJL residual sign bit per dimension. Default 2. With --kv turboquant.\n"
+"  --tq-v-bits N        TurboQuant V scalar width in bits (1, 2, 3, 4 or 8) per 32-value group, each group carrying an fp16 d and m. Default 4. With --kv turboquant.\n"
 "  --serve              stay resident and take requests on stdin (the server's mode)\n"
 "  --exp NAME=VALUE[,...]  diagnostics; concur9_logit_hash=1 prints a hash of each accepted row's\n"
 "                       logits on stderr; beside_loan=1 makes a prompt read beside decoding slots\n"
