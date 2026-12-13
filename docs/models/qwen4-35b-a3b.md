@@ -83,7 +83,7 @@ Given on the command line or in a config file ([configuration](../configuration/
 | Setting | What it does here |
 | --- | --- |
 | `--ple-io direct` or `ram` | `direct` (the default) reads the n-gram table's rows from the SSD, so it takes no RAM of its own; `ram` locks the table in RAM at start and reads its rows faster. A rotational disk needs `ram`. |
-| `--kv` | `fp16` (default), `int8` (recommended) or `nvfp4` (7.0 KB a token against int8's 11.8; opt-in, [KV cache](#kv-cache-formats)). `k8v4` and `k8v5` are accepted as on Flash-Next and are not measured on this model. |
+| `--kv` | `fp16` (default), `int8` (recommended) or `nvfp4` (7.0 KB a token against int8's 11.8; opt-in, [KV cache](#kv-cache-formats)). `k8v4` and `k8v5` are accepted as on Flash-Next and are not measured on this model; the experimental `turboquant` is measured in [KV cache formats](#kv-cache-formats). |
 | `--max-context` | Default 8,192, up to 1,048,576. |
 | `--drafter`, `--spec` | `dflash2` (the default on one card and beside a peer) or `mtp`; `--spec` default 8, `0` turns drafting off ([drafting](#drafting)). |
 | `--max-running` | The most requests that run at once, 1 to 64, default 1 (continuous batching: every slot's cells and state come from the KV pool; the batch windows are sized for N). |
@@ -204,3 +204,5 @@ Concurrent structured-output requests of 4096 tokens each (DFlash 2, `--max-cont
 The cells a little below int8 (prose, C=64 steady, 500K) differ in acceptance, not speed: the time per window is equal or lower.
 
 `--kv-resident N` streams the cache from pinned RAM. With `nvfp4` the streamed cache takes the fused decode prelude and its slots share batch windows (the resolve runs on parallel blocks, PDL-linked), and its output is bitwise the resident cache's. Streamed `nvfp4` on the same card at 32K: structured output 1,152 tok/s against 1,178 resident, and 16 concurrent requests 4,359 against 4,488. At 128K and 500K it is 7 to 9% below resident (the PCIe page copies) and frees 2.7 GiB at 500K. Streamed `fp16` and `k8v4` still take turns.
+
+`--kv turboquant` (experimental) rotates both sides (the same FWHT-256 as `nvfp4`) and stores K as 2-bit Lloyd-Max codes with 1-bit QJL residual signs and V as asymmetric 4-bit groups: 520 bytes per cell against `int8`'s 1,056 and `fp16`'s 2,048 (25.4% of `fp16`). It is resident-only (no `--kv-resident`, no ring), keeps the MTP drafter on `int8`, and its rows run in shared batch windows.
