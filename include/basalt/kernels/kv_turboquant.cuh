@@ -105,10 +105,11 @@ __device__ __forceinline__ uint8_t tq_v4_lane(float x, uint16_t& d, uint16_t& m)
     m = mb;
     return (uint8_t) ((q & 15) | ((qn & 15) << 4));
 }
-/// Element e (0..31) of a V group.
+/// Element e (0..31) of a V group. The explicit IEEE ops (no contraction) let a host reference dequantize
+/// bit for bit, as kv_k8v5's gather comparison does.
 __device__ __forceinline__ float tq_v4_value(const tq_v_group& g, int e) {
     const int code = (g.codes[e / 2] >> (4 * (e % 2))) & 15;
-    return f32_from_f16(g.d) * (float) code + f32_from_f16(g.m);
+    return __fadd_rn(__fmul_rn(f32_from_f16(g.d), (float) code), f32_from_f16(g.m));
 }
 #endif  // __CUDACC__
 
