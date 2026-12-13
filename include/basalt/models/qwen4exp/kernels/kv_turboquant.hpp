@@ -24,35 +24,43 @@
 
 namespace basalt::kernels {
 
-inline uint64_t kv_tq_key_bytes_per_head(int64_t head_dim) { return tq_key_bytes((uint64_t) head_dim); }
-inline uint64_t kv_tq_value_bytes_per_head(int64_t head_dim) { return tq_value_bytes((uint64_t) head_dim); }
-/// Bytes per cell and KV head: 260 for head_dim 256 (100 K row + 160 V).
-inline uint64_t kv_tq_bytes_per_head(int64_t head_dim) {
-    return kv_tq_key_bytes_per_head(head_dim) + kv_tq_value_bytes_per_head(head_dim);
+inline uint64_t kv_tq_key_bytes_per_head(int64_t head_dim, int k_bits = TQ_K_BITS) {
+    return tq_key_bytes((uint64_t) head_dim, k_bits);
+}
+inline uint64_t kv_tq_value_bytes_per_head(int64_t head_dim, int v_bits = TQ_V_BITS) {
+    return tq_value_bytes((uint64_t) head_dim, v_bits);
+}
+/// Bytes per cell and KV head at the given widths: 260 for head_dim 256 at the defaults (100 K row + 160 V).
+inline uint64_t kv_tq_bytes_per_head(int64_t head_dim, int k_bits = TQ_K_BITS, int v_bits = TQ_V_BITS) {
+    return kv_tq_key_bytes_per_head(head_dim, k_bits) + kv_tq_value_bytes_per_head(head_dim, v_bits);
 }
 
-/// The 2-bit Lloyd-Max codebook: sorted centroids and the interior decision boundaries between them (the
-/// outermost cells extend to -1 and +1; the code of u is the index of the first boundary above u, else 3).
+/// The Lloyd-Max codebook at `bits` bits: sorted centroids and the interior decision boundaries between them
+/// (the outermost cells extend to -1 and +1; the code of u is the index of the first boundary above u, else
+/// 2^bits - 1). The arrays are sized for the widest selectable width (kTqMaxCentroids); only the first
+/// 2^bits centroids / 2^bits - 1 boundaries are meaningful at the solved width `bits`.
 struct TqCodebook {
-    double centroids[4] = {0.0, 0.0, 0.0, 0.0};
-    double boundaries[3] = {0.0, 0.0, 0.0};
+    double centroids[kTqMaxCentroids] = {};
+    double boundaries[kTqMaxCentroids - 1] = {};
     double mse_per_coord = 0.0;  ///< the converged Lloyd-Max cost, for tests and the docs
+    int bits = TQ_K_BITS;        ///< the solved width: 2^bits centroids, 2^bits - 1 boundaries
 };
 
-/// Solves the 2-bit Lloyd-Max codebook for `head_dim` by numerical integration of the sphere-coordinate
+/// Solves the `bits`-bit Lloyd-Max codebook for `head_dim` by numerical integration of the sphere-coordinate
 /// marginal - the same method as the reference implementation; deterministic, and the test pins it against
-/// the reference's converged values.
-void tq_lloyd_max_codebook(int64_t head_dim, TqCodebook& out);
+/// the reference's converged values. `bits` must be in {1, 2, 3, 4, 8}; the default is the 2-bit codebook.
+void tq_lloyd_max_codebook(int64_t head_dim, TqCodebook& out, int bits = TQ_K_BITS);
 
 /// Fills `S` (d x d, row-major) with i.i.d. N(0, 1) values from `seed` (mt19937 + Box-Muller); deterministic
 /// per seed, so the same layer on every run sees the same projection.
 void tq_qjl_matrix(float* S, int64_t d, uint32_t seed);
 
-/// The process's shared TurboQuant constants for `head_dim`: the fixed 2-bit codebook and ONE QJL
-/// projection matrix, solved and generated once and shared by every state (the matrix is device-resident;
-/// states copy the rest by value). Thread-safe; never freed (process lifetime, like the identity page
-/// table). Called from state init and the prompt carve, never from a captured graph.
-const TqLayerConsts& tq_shared_consts(int64_t head_dim);
+/// The process's shared TurboQuant constants for (`head_dim`, `k_bits`): the fixed codebook and ONE QJL
+/// projection matrix, solved and generated once and shared by every state at that width (the matrix is
+/// device-resident; states copy the rest by value and set v_bits). Thread-safe; never freed (process
+/// lifetime, like the identity page table). Called from state init and the prompt carve, never from a
+/// captured graph.
+const TqLayerConsts& tq_shared_consts(int64_t head_dim, int k_bits = TQ_K_BITS);
 
 /// Append the (already rotated) cell at step[kStepPos]. Graph-capturable: the position and the page come from
 /// device memory, as for every other capturable QSA kernel. Mode 0 only: this format has no host copy.
