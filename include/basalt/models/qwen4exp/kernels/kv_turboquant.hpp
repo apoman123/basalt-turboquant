@@ -48,6 +48,12 @@ void tq_lloyd_max_codebook(int64_t head_dim, TqCodebook& out);
 /// per seed, so the same layer on every run sees the same projection.
 void tq_qjl_matrix(float* S, int64_t d, uint32_t seed);
 
+/// The process's shared TurboQuant constants for `head_dim`: the fixed 2-bit codebook and ONE QJL
+/// projection matrix, solved and generated once and shared by every state (the matrix is device-resident;
+/// states copy the rest by value). Thread-safe; never freed (process lifetime, like the identity page
+/// table). Called from state init and the prompt carve, never from a captured graph.
+const TqLayerConsts& tq_shared_consts(int64_t head_dim);
+
 /// Append the (already rotated) cell at step[kStepPos]. Graph-capturable: the position and the page come from
 /// device memory, as for every other capturable QSA kernel. Mode 0 only: this format has no host copy.
 void kv_append_turboquant_step(uint8_t* k_tq, uint8_t* v_tq, const int32_t* page_table, const int32_t* step,

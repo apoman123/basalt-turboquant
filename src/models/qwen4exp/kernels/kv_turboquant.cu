@@ -12,6 +12,8 @@
 #include <cstdlib>
 #include <functional>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <random>
 #include <vector>
 
@@ -279,6 +281,43 @@ __global__ void tq_qjl_sketch_kernel(const float* __restrict__ q, TqLayerConsts 
 }
 
 }  // namespace
+
+const TqLayerConsts& tq_shared_consts(int64_t head_dim) {
+    static std::mutex mu;
+    static std::map<int64_t, TqLayerConsts> consts;
+    const std::lock_guard<std::mutex> lock(mu);
+    const auto it = consts.find(head_dim);
+    if (it != consts.end()) return it->second;
+    if (head_dim % TQ_BLOCK != 0 || head_dim > kTqMaxHeadDim) {
+        basalt::log::error("basalt", "kv_turboquant: shared consts need head_dim a positive multiple of %d at most %d, "
+                                     "got %lld",
+                           TQ_BLOCK, kTqMaxHeadDim, (long long) head_dim);
+        std::exit(1);
+    }
+    // The seed is the TurboQuant paper's publication date: the projection is part of the codec, so every
+    // layer and every run must see the same matrix.
+    constexpr uint32_t kTqQjlSeed = 20260324u;
+    TqCodebook cb;
+    tq_lloyd_max_codebook(head_dim, cb);
+    TqLayerConsts c;
+    for (int i = 0; i < 4; ++i) c.centroids[i] = (float) cb.centroids[i];
+    for (int i = 0; i < 3; ++i) c.boundaries[i] = (float) cb.boundaries[i];
+    c.qjl_scale = tq_qjl_scale(head_dim);
+    std::vector<float> S_host((size_t) head_dim * head_dim);
+    tq_qjl_matrix(S_host.data(), head_dim, kTqQjlSeed);
+    float* S_dev = nullptr;
+    if (cudaMalloc((void**) &S_dev, S_host.size() * 4) != cudaSuccess) {
+        (void) cudaGetLastError();
+        basalt::log::error("basalt", "kv_turboquant: no device memory for the %lld x %lld QJL matrix",
+                           (long long) head_dim, (long long) head_dim);
+        std::exit(1);
+    }
+    cudaMemcpy(S_dev, S_host.data(), S_host.size() * 4, cudaMemcpyHostToDevice);
+    cudaDeviceSynchronize();
+    check("tq_shared_consts upload");
+    c.S = S_dev;
+    return consts.emplace(head_dim, c).first->second;
+}
 
 void kv_append_turboquant_step(uint8_t* k_tq, uint8_t* v_tq, const int32_t* page_table, const int32_t* step,
                                const float* kcur, const float* vcur, const QsaShapes& s,

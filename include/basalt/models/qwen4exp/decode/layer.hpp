@@ -33,6 +33,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/core/weights.hpp"
 
+#include "basalt/kernels/kv_turboquant.cuh"
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
@@ -219,8 +220,17 @@ struct QsaState {
     bool kv_k8v5 = false;
     uint8_t* k_q80 = nullptr;        ///< Q8_0 K blocks [page][kv_head][page_size][head_dim / 32 * 34]
     uint8_t* v_q51 = nullptr;        ///< Q5_1 V blocks [page][kv_head][page_size][head_dim / 32 * 24]
+    /// TurboQuant (`--kv turboquant`, kv_turboquant.hpp): rotated 2-bit Lloyd-Max K codes + 1-bit QJL
+    /// residual signs, V as asymmetric 4-bit groups - 520 B per cell. Mode 0 only, like K8V4/K8V5; the
+    /// drafter's ring stays plain INT8.
+    bool kv_tq = false;
+    uint8_t* k_tq = nullptr;         ///< K rows [page][kv_head][page_size][tq_key_bytes(head_dim)]
+    uint8_t* v_tq = nullptr;         ///< V rows [page][kv_head][page_size][tq_value_bytes(head_dim)]
+    /// The codec constants (codebook, the shared QJL projection, head_dim): solved once per head_dim and
+    /// shared by every state; `S` is device-resident, the rest is copied by value.
+    basalt::kernels::TqLayerConsts tq;
     /// K and V go through kv_q4.hpp's Walsh-Hadamard rotation before they are stored, the queries too, the output
-    /// back: for NVFP4, and for k8v5
+    /// back: for NVFP4, and for k8v5 and TurboQuant
     bool kv_rot = false;
     int32_t* page_table = nullptr;   ///< (n_pages,) logical page -> physical page (-1: not resident, streamed)
     /// The elastic KV (qsa_set_kv_elastic): the pool arrays above live in this arena's ranges, and only its first
@@ -276,8 +286,9 @@ struct QsaState {
 };
 
 /// The state's K/V format as the `kv_mode` codes of the attention kernels (`kernels/qsa_dec_attn_body_verify.inc`'s
-/// `kv_mode_of`): 0 FP16, 1 INT8, 6 NVFP4, 7 K8V5.
+/// `kv_mode_of`): 0 FP16, 1 INT8, 6 NVFP4, 7 K8V5, 8 TurboQuant.
 inline int qsa_kv_mode_code(const QsaState& st) {
+    if (st.kv_tq) return 8;
     if (st.kv_k8v5) return 7;
     if (st.kv_q4) return 6;
     return st.kv_int8 ? 1 : 0;
@@ -337,7 +348,12 @@ bool qsa_kv_hybrid();
 /// K8V5 (`--kv k8v5`): K in rotated Q8_0 blocks, V in rotated Q5_1 blocks - 928 B per cell.
 void qsa_set_kv_k8v5(bool enabled);
 bool qsa_kv_k8v5();
-/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvK8V5).
+/// TurboQuant (`--kv turboquant`): rotated 2-bit Lloyd-Max K codes + 1-bit QJL residual signs, V as
+/// asymmetric 4-bit groups - 520 B per cell. Not with --kv-resident or a ring.
+void qsa_set_kv_turboquant(bool enabled);
+bool qsa_kv_turboquant();
+/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvK8V5 /
+/// kKvTurboQuant).
 inline int qsa_kv_format(const QsaState& st) {
     // A hybrid K8V4 state is mode 0 only and never reaches the block movers; refuse rather than let it
     // fall through to kKvF16 - a wrong layout silently applied is worse than a hard stop (PR review).
@@ -345,10 +361,11 @@ inline int qsa_kv_format(const QsaState& st) {
         basalt::log::error("basalt", "qsa_kv_format: a hybrid K8V4 state must never reach the block movers");
         std::exit(1);   // the kernels' own "unsupported geometry" convention (kv_q8.cu, qsa_decode_attn.cu)
     }
-    return st.kv_k8v5 ? basalt::kernels::kKvK8V5
-         : st.kv_q4   ? basalt::kernels::kKvQ4
-         : st.kv_int8 ? basalt::kernels::kKvInt8
-                      : basalt::kernels::kKvF16;
+    return st.kv_tq       ? basalt::kernels::kKvTurboQuant
+         : st.kv_k8v5     ? basalt::kernels::kKvK8V5
+         : st.kv_q4       ? basalt::kernels::kKvQ4
+         : st.kv_int8     ? basalt::kernels::kKvInt8
+                          : basalt::kernels::kKvF16;
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0);
