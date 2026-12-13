@@ -81,8 +81,9 @@ std::optional<int> prepare_input_options(Options& o) {
         return 2;
     }
     if (o.kv.empty()) o.kv = "fp16";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "nvfp4" && o.kv != "k8v4" && o.kv != "k8v5") {
-        basalt::log::error("basalt generate", "--kv must be fp16, int8, nvfp4, k8v4 or k8v5");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "nvfp4" && o.kv != "k8v4" && o.kv != "k8v5" &&
+        o.kv != "turboquant") {
+        basalt::log::error("basalt generate", "--kv must be fp16, int8, nvfp4, k8v4, k8v5 or turboquant");
         return 2;
     }
     return std::nullopt;
@@ -138,6 +139,12 @@ std::optional<int> validate_kv_streaming(const Options& o) {
     }
     if (o.kv == "k8v4" && o.kv_resident > 0) {
         basalt::log::error("basalt generate", "--kv %s does not support --kv-resident streaming (yet)", o.kv.c_str());
+        return 2;
+    }
+    if (o.kv == "turboquant" && o.kv_resident > 0) {
+        basalt::log::error("basalt generate", "--kv %s does not support --kv-resident streaming (yet): TurboQuant "
+                             "is resident-only (mode 0)",
+                           o.kv.c_str());
         return 2;
     }
     return std::nullopt;
