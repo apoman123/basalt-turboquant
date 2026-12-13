@@ -11,12 +11,16 @@
 //   [5/7] mode 8 against mode 0 (fp16 pools) on the same KV: the relative error, reported.
 //   [6/7] graph capture + replay of the step append: the graph's bytes equal two direct appends'.
 //   [7/7] the segmented form (the batch-record window's call): per-row slots over the same pools.
+// Timing-only output compares captured attention for INT8, K8V5 and TurboQuant on the same 2048-cell fixture;
+// it excludes packing and rotations and reports compressed-pool traffic, not total L2 traffic.
 // The edge cells (zeros, a constant, subnormals, a large value, an asymmetric range) stay in every pool - their
 // read/write path is proven bitwise by kv_turboquant_parity - but the fidelity comparisons select random cells
 // only: an adversarial row like the large-value cell has a residual as long as the key itself, so the QJL score
 // noise swamps the O(1) signal and even correct kernels disagree on softmax ties under fp32 ordering.
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_turboquant.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
@@ -582,6 +586,73 @@ int main() {
         std::printf("[7/7] segmented attention (2 slots, per-row page tables): %s (vs pool-bytes ref %.2e)\n",
                     sok ? "PASS" : "FAIL", max_s);
         if (!sok) g_fail = 1;
+    }
+
+    // No timing threshold: a slow or shared card must not turn a correctness test into a flaky gate.
+    {
+        int8_t *k8 = dalloc<int8_t>((size_t) cells * H * D), *v8 = dalloc<int8_t>((size_t) cells * H * D);
+        uint16_t *ks = dalloc<uint16_t>((size_t) cells * H * D / 64),
+                 *vs = dalloc<uint16_t>((size_t) cells * H * D / 64);
+        uint8_t *k80 = dalloc<uint8_t>((size_t) cells * H * k::kv_k8v5_key_bytes_per_head(D)),
+                *v51 = dalloc<uint8_t>((size_t) cells * H * k::kv_k8v5_value_bytes_per_head(D));
+        int32_t* pack_step = dalloc<int32_t>(k::kStepCount);
+        for (int c = 0; c < cells; ++c) {
+            int32_t step[k::kStepCount];
+            k::qsa_step_fill(step, c, s);
+            ck(cudaMemcpy(pack_step, step, sizeof step, cudaMemcpyHostToDevice), "timing pack step");
+            k::kv_append_q8_step(k8, v8, ks, vs, d_table, pack_step,
+                                 d_Krot + (size_t) c * H * D, d_Vrot + (size_t) c * H * D, s, nullptr);
+        }
+        k::kv_append_k8v5(k80, v51, d_table, 0, cells, d_Krot, d_Vrot, s, nullptr);
+        ck(cudaDeviceSynchronize(), "timing pools ready");
+        k::QsaAttnPools p8, p7;
+        p8.k_q = k8; p8.v_q = v8; p8.k_scale = ks; p8.v_scale = vs; p8.page_table = d_table;
+        p7.k_q80 = k80; p7.v_q51 = v51; p7.page_table = d_table;
+        /// One format's attention arguments and compressed-pool bytes per cell.
+        struct TimingCase {
+            const char* name;
+            k::QsaAttnPools pools;
+            uint64_t bytes;
+        };
+        const TimingCase cases[] = {
+            {"int8", p8, k::kv_q8_bytes_per_cell(s)},
+            {"k8v5", p7, (uint64_t) H * k::kv_k8v5_bytes_per_head(D)},
+            {"turboquant", pools, (uint64_t) H * (k_row + v_row)},
+        };
+        std::printf("timing: captured attention, cap=%d, kv_heads=%d, query_heads=%d, head_dim=%d; "
+                    "median of 3 x 400 replays, packing/rotations excluded\n", cells, H, QH, D);
+        cudaStream_t stream = nullptr;
+        ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "timing stream");
+        cudaEvent_t begin, end;
+        ck(cudaEventCreate(&begin), "timing begin");
+        ck(cudaEventCreate(&end), "timing end");
+        for (const auto& item : cases) {
+            ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "timing capture");
+            k::qsa_decode_attn_step(d_q, item.pools, d_ids_all, d_step_all, cells, s, d_scr, d_attn, stream);
+            cudaGraph_t graph = nullptr;
+            ck(cudaStreamEndCapture(stream, &graph), "timing capture end");
+            cudaGraphExec_t exec = nullptr;
+            ck(cudaGraphInstantiate(&exec, graph, 0), "timing instantiate");
+            for (int i = 0; i < 20; ++i) ck(cudaGraphLaunch(exec, stream), "timing warmup");
+            float samples[3];
+            for (float& sample : samples) {
+                ck(cudaEventRecord(begin, stream), "timing record begin");
+                for (int i = 0; i < 400; ++i) ck(cudaGraphLaunch(exec, stream), "timing replay");
+                ck(cudaEventRecord(end, stream), "timing record end");
+                ck(cudaEventSynchronize(end), "timing synchronize");
+                ck(cudaEventElapsedTime(&sample, begin, end), "timing elapsed");
+            }
+            std::sort(samples, samples + 3);
+            const double us = samples[1] * 1000.0 / 400;
+            std::printf("timing: %-10s %8.3f us/call %8.2f pool GB/s\n", item.name, us,
+                        (double) cells * item.bytes / (us * 1000.0));
+            ck(cudaGraphExecDestroy(exec), "timing exec destroy");
+            ck(cudaGraphDestroy(graph), "timing graph destroy");
+        }
+        ck(cudaEventDestroy(begin), "timing begin destroy");
+        ck(cudaEventDestroy(end), "timing end destroy");
+        ck(cudaStreamDestroy(stream), "timing stream destroy");
+        cudaFree(k8); cudaFree(v8); cudaFree(ks); cudaFree(vs); cudaFree(k80); cudaFree(v51); cudaFree(pack_step);
     }
 
     std::printf(g_fail ? "qsa_tq_attn_parity: FAIL\n" : "qsa_tq_attn_parity: PASS\n");

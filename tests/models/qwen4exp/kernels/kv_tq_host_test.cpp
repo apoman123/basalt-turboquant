@@ -143,6 +143,16 @@ void test_prompt_refusal() {
         dummy<float>(), pools, dummy<int32_t>(), dummy<int32_t>(), 4,
         basalt::kernels::qsa_real_shapes(), dummy<float>(), 1, nullptr);
     report(4, "the prompt batch refuses TurboQuant pools (falls back to decode mode 8)", ok);
+    report(4, "the gated prompt refuses TurboQuant pools",
+           !basalt::kernels::qsa_prompt_attn_gated(dummy<float>(), pools, dummy<int32_t>(), dummy<int32_t>(),
+                                                  4, basalt::kernels::qsa_real_shapes(), dummy<float>(),
+                                                  dummy<uint16_t>(), 1, nullptr));
+    auto union_shape = basalt::kernels::qsa_real_shapes();
+    union_shape.n_head = 8 * union_shape.n_head_kv;
+    report(4, "the block-union prompt refuses TurboQuant pools",
+           !basalt::kernels::qsa_prompt_attn_union(
+               dummy<float>(), pools, dummy<int32_t>(), dummy<int32_t>(), 4, union_shape, dummy<float>(),
+               nullptr, nullptr, 1, dummy<float>(), basalt::kernels::qsa_prompt_union_scratch_bytes(1), nullptr));
 }
 
 /// Checks that all codec constants and pools bind to mode eight.
