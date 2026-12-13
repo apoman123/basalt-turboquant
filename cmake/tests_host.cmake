@@ -381,6 +381,15 @@ target_link_libraries(kv_turboquant_codebook_parity PRIVATE model_qwen4exp_kerne
 basalt_embed_manifest(kv_turboquant_codebook_parity)
 basalt_cpu_test(NAME kv_turboquant_codebook_parity COMMAND kv_turboquant_codebook_parity)
 set_tests_properties(kv_turboquant_codebook_parity PROPERTIES TIMEOUT 300)
+
+# The TurboQuant host-side contracts: the pre-launch refusals (a forked child must die on the refusal path),
+# the mode-8 pools binding and the CLI validators. No GPU: every check is host math or a pure function.
+add_executable(kv_tq_host_test tests/models/qwen4exp/kernels/kv_tq_host_test.cpp)
+target_include_directories(kv_tq_host_test PRIVATE ${_gpu_include_directories})
+target_link_libraries(kv_tq_host_test PRIVATE model_qwen4exp_kernels kernels model_qwen4exp ${_gpu_runtime_target})
+basalt_embed_manifest(kv_tq_host_test)
+basalt_cpu_test(NAME kv_tq_host_test COMMAND kv_tq_host_test)
+set_tests_properties(kv_tq_host_test PROPERTIES TIMEOUT 120)
 endif()
 
 # The GPU test runs ON THE TARGET PC. `--selftest` allocates

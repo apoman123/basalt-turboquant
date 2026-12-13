@@ -1,0 +1,177 @@
+// tests/models/qwen4exp/kernels/kv_tq_host_test.cpp - the TurboQuant host-side contracts: every guard that
+// refuses bad input ends in std::exit(1) before a kernel launch, so each refusal check forks a child and
+// asserts the child died on the refusal path. The mode-8 pools binding and the CLI validators are plain
+// host functions. No GPU: nothing here allocates device memory or launches a kernel.
+//
+//   [1/6] codec geometry refusals: the Lloyd-Max codebook (head_dim < 3), the QJL projection (d <= 0),
+//         the shared consts and the QJL sketch (head_dim not a positive multiple of TQ_BLOCK at most
+//         kTqMaxHeadDim);
+//   [2/6] the append geometry refusal: kv_append_turboquant_step validates the shapes before launching;
+//   [3/6] the attention refusals: the step and batch forms refuse incomplete mode-8 pools (K without V/S),
+//         the segmented form refuses unsupported geometry;
+//   [4/6] the prompt-fallback refusal: qsa_prompt_attn_batch returns false for TurboQuant pools - there is
+//         no tensor-core kernel for them and the caller falls back to decode mode 8, which carries the
+//         QJL estimator;
+//   [5/6] the mode-8 pools binding: qsa_attn_pools binds the TurboQuant K/V rows, the QJL projection and
+//         the codebook centroids from a TurboQuant state;
+//   [6/6] the CLI validators: --kv accepts turboquant and refuses unknown values; turboquant refuses
+//         --kv-resident streaming (it is resident-only, mode 0).
+#include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_turboquant.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
+#include "basalt/models/qwen4exp/options.hpp"
+#include "models/qwen4exp/cli/options.hpp"
+
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+
+namespace {
+
+int g_fail = 0;
+
+void report(int group, const char* name, bool ok) {
+    std::printf("[%d/6] %s: %s\n", group, name, ok ? "PASS" : "FAIL");
+    if (!ok) ++g_fail;
+}
+
+// Runs fn in a forked child: the refusal path ends in std::exit(1), so a passing check is a child that died
+// with status 1. A child that reaches the end never exited - the guard did not fire - and fails the check.
+// The child's stderr carries the refusal's own message as evidence.
+void expect_exit1(int group, const char* name, void (*fn)()) {
+    std::fflush(nullptr);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        fn();
+        std::_Exit(0);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    report(group, name, WIFEXITED(status) && WEXITSTATUS(status) == 1);
+}
+
+// Non-null dummy pointers: the refusals fire before any buffer is touched, and the geometry guards pass on
+// them, so exactly the refusal under test fires.
+template <typename T>
+T* dummy() {
+    return reinterpret_cast<T*>(0x1);
+}
+
+void test_codec_refusals() {
+    expect_exit1(1, "the codebook refuses head_dim < 3", [] {
+        basalt::kernels::TqCodebook cb{};
+        basalt::kernels::tq_lloyd_max_codebook(2, cb);
+    });
+    expect_exit1(1, "the QJL projection refuses d <= 0", [] { basalt::kernels::tq_qjl_matrix(nullptr, 0, 20260324u); });
+    expect_exit1(1, "the shared consts refuse head_dim 100", [] { basalt::kernels::tq_shared_consts(100); });
+    expect_exit1(1, "the QJL sketch refuses head_dim 100", [] {
+        basalt::kernels::tq_qjl_sketch(nullptr, basalt::kernels::TqLayerConsts{}, 1, 1, 100, nullptr, nullptr);
+    });
+}
+
+void test_append_refusal() {
+    expect_exit1(2, "the step append refuses head_dim 100", [] {
+        auto s = basalt::kernels::qsa_real_shapes();
+        s.head_dim = 100;
+        basalt::kernels::kv_append_turboquant_step(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, s,
+                                                   basalt::kernels::TqLayerConsts{}, nullptr);
+    });
+}
+
+void test_attention_refusals() {
+    expect_exit1(3, "the step attention refuses incomplete TurboQuant pools", [] {
+        basalt::kernels::QsaAttnPools pools;
+        pools.k_tq = dummy<uint8_t>();   // K without V/S: mode 8 with an incomplete pool set
+        pools.page_table = dummy<int32_t>();
+        basalt::kernels::qsa_decode_attn_step(dummy<float>(), pools, dummy<int32_t>(),
+                                              dummy<int32_t>(), 4, basalt::kernels::qsa_real_shapes(),
+                                              dummy<float>(), dummy<float>(), nullptr);
+    });
+    expect_exit1(3, "the batched attention refuses incomplete TurboQuant pools", [] {
+        basalt::kernels::QsaAttnPools pools;
+        pools.k_tq = dummy<uint8_t>();
+        pools.page_table = dummy<int32_t>();
+        basalt::kernels::qsa_decode_attn_batch(dummy<float>(), pools, dummy<int32_t>(),
+                                               dummy<int32_t>(), 4, basalt::kernels::qsa_real_shapes(),
+                                               dummy<float>(), dummy<float>(), 1, nullptr);
+    });
+    expect_exit1(3, "the segmented attention refuses unsupported geometry", [] {
+        basalt::kernels::QsaSegTable t{};   // no rows: cap 0 and n_rows < n_q both refuse
+        basalt::kernels::qsa_decode_attn_seg_tq(dummy<float>(), t, dummy<int32_t>(),
+                                                dummy<int32_t>(), 0, basalt::kernels::qsa_real_shapes(),
+                                                dummy<float>(), dummy<float>(), 1, nullptr);
+    });
+}
+
+void test_prompt_refusal() {
+    basalt::kernels::QsaAttnPools pools;
+    pools.k_tq = dummy<uint8_t>();
+    pools.page_table = dummy<int32_t>();
+    const bool ok = !basalt::kernels::qsa_prompt_attn_batch(
+        dummy<float>(), pools, dummy<int32_t>(), dummy<int32_t>(), 4,
+        basalt::kernels::qsa_real_shapes(), dummy<float>(), 1, nullptr);
+    report(4, "the prompt batch refuses TurboQuant pools (falls back to decode mode 8)", ok);
+}
+
+void test_pools_binding() {
+    basalt::core::QsaState st{};
+    st.kv_tq = true;
+    st.k_tq = reinterpret_cast<uint8_t*>(0xA1);
+    st.v_tq = reinterpret_cast<uint8_t*>(0xB2);
+    st.tq.S = reinterpret_cast<const float*>(0xC3);
+    st.tq.centroids[0] = 1.0f;
+    st.tq.centroids[1] = 2.0f;
+    st.tq.centroids[2] = 3.0f;
+    st.tq.centroids[3] = 4.0f;
+    st.page_table = reinterpret_cast<int32_t*>(0xD4);
+    const basalt::kernels::QsaAttnPools pools = basalt::core::qsa_attn_pools(st);
+    bool ok = pools.k_tq == st.k_tq && pools.v_tq == st.v_tq && pools.tq_S == st.tq.S &&
+              pools.page_table == st.page_table;
+    for (int i = 0; i < 4 && ok; ++i) ok = pools.tq_centroids[i] == st.tq.centroids[i];
+    report(5, "qsa_attn_pools binds the mode-8 pools, the projection and the centroids", ok);
+}
+
+void test_cli_validators() {
+    using basalt::models::qwen4exp::Options;
+    using basalt::models::qwen4exp::cli::prepare_input_options;
+    using basalt::models::qwen4exp::cli::validate_kv_streaming;
+
+    Options bogus{};
+    bogus.tokens = {42};
+    bogus.kv = "bogus";
+    report(6, "prepare_input_options refuses an unknown --kv value", prepare_input_options(bogus) == 2);
+
+    Options tq{};
+    tq.tokens = {42};
+    tq.kv = "turboquant";
+    report(6, "prepare_input_options accepts turboquant", !prepare_input_options(tq).has_value());
+
+    Options streamed{};
+    streamed.kv = "turboquant";
+    streamed.kv_resident = 1024;
+    report(6, "turboquant refuses --kv-resident streaming", validate_kv_streaming(streamed) == 2);
+
+    Options resident{};
+    resident.kv = "turboquant";
+    resident.kv_resident = 0;
+    report(6, "turboquant accepts resident-only mode", !validate_kv_streaming(resident).has_value());
+}
+
+}  // namespace
+
+int main() {
+    test_codec_refusals();
+    test_append_refusal();
+    test_attention_refusals();
+    test_prompt_refusal();
+    test_pools_binding();
+    test_cli_validators();
+    std::printf("%s\n", g_fail == 0 ? "PASS" : "FAIL");
+    return g_fail == 0 ? 0 : 1;
+}
