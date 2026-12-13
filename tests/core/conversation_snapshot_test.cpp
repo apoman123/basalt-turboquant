@@ -53,7 +53,7 @@ struct Fixture {
             cuda_check(cudaMalloc(&raw, n)); device.push_back(raw); p = static_cast<T*>(raw);
         }
     }
-    Fixture(int fmt, int mode) {
+    Fixture(int fmt, int mode, int tq_k = 0, int tq_v = 0) {
         auto& st = state;
         st.kv_mode = mode; st.kv_int8 = fmt==kKvInt8; st.kv_q4 = fmt==kKvQ4; st.kv_fp4 = fmt==kKvQ4; st.kv_hybrid = fmt==3;
         st.kv_k8v5 = fmt==5;
@@ -75,7 +75,10 @@ struct Fixture {
             alloc(st.k_q80,sizes[0]); alloc(st.v_q51,sizes[1]);
             sources[0]=st.k_q80; sources[1]=st.v_q51;
         } else if (fmt==6) {
-            sizes = {rows*kv_tq_key_bytes_per_head(g.head_dim), rows*kv_tq_value_bytes_per_head(g.head_dim), 0, 0,
+            if (tq_k) st.tq.k_bits = tq_k;
+            if (tq_v) st.tq.v_bits = tq_v;
+            sizes = {rows*kv_tq_key_bytes_per_head(g.head_dim, st.tq.k_bits),
+                     rows*kv_tq_value_bytes_per_head(g.head_dim, st.tq.v_bits), 0, 0,
                      (size_t)st.idx_pooled_rows*g.idx_key_dim*4};
             alloc(st.k_tq,sizes[0]); alloc(st.v_tq,sizes[1]);
             sources[0]=st.k_tq; sources[1]=st.v_tq;
@@ -290,8 +293,8 @@ void grouped_streams(bool int8) {
     cuda_check(cudaFree(sb));
 }
 
-void full_session(int fmt, int mode, int experts) {
-    Fixture main(fmt,mode), draft((fmt==3||fmt==5||fmt==6)?kKvInt8:fmt,2);
+void full_session(int fmt, int mode, int experts, int tq_k = 0, int tq_v = 0) {
+    Fixture main(fmt,mode,tq_k,tq_v), draft((fmt==3||fmt==5||fmt==6)?kKvInt8:fmt,2);
     auto& g=main.g;
     g.n_layers=4; g.n_expert=experts;
     g.ssm_state_size=2; g.ssm_v_heads=2; g.ssm_conv_channels=8;
@@ -520,6 +523,55 @@ void elastic_backing() {
     check(conversation_kv_restore(image,f.state,f.g,3,true,err)==false,"a shorter extent than the image is incompatible");
     f.state.kv_arena=nullptr;
 }
+
+// TurboQuant widths travel with a snapshot: the configured widths size a state's pools and reach it, its image
+// carries them, and a restore or a device copy into a state of different widths is refused.
+void tq_widths() {
+    std::string err;
+    const ModelGeometry g;
+    constexpr int64_t max_cells = 64;
+    qsa_set_kv_turboquant(true);
+    // the configured widths size the state's pools
+    qsa_set_kv_turboquant_bits(3, 8);
+    const uint64_t bytes38 = qsa_state_bytes(g, max_cells, true, 0);
+    qsa_set_kv_turboquant_bits(1, 2);
+    const uint64_t bytes12 = qsa_state_bytes(g, max_cells, true, 0);
+    check(bytes38 > 0 && bytes38 != bytes12, "the configured widths size the state's pools");
+    // a state initialized at 3/8 carries them
+    qsa_set_kv_turboquant_bits(3, 8);
+    QsaState st{};
+    void* base = nullptr;
+    cuda_check(cudaMalloc(&base, bytes38));
+    cuda_check(cudaMemset(base, 0, bytes38));
+    check(qsa_state_init(g, max_cells, base, st, nullptr, 0) > 0, "init a TurboQuant state");
+    check(st.kv_tq && st.tq.k_bits == 3 && st.tq.v_bits == 8, "the state carries the configured widths");
+    // its image carries them, restores into a state of the same widths, and is refused elsewhere
+    ConversationKv image;
+    check(conversation_kv_save(image, st, g, 8, true, err), "save a snapshot at 3/8");
+    check(image.format == 6 && image.tq_k_bits == 3 && image.tq_v_bits == 8, "the image carries the widths");
+    Fixture same(6, 0, 3, 8);
+    same.fill(13);
+    check(conversation_kv_restore(image, same.state, g, 8, true, err), "restore into the same widths");
+    Fixture other(6, 0);   // the default 2/4
+    other.fill(13);
+    check(!conversation_kv_restore(image, other.state, g, 8, true, err), "restore across widths is refused");
+    check(!conversation_kv_copy(st, other.state, g, 8, true, err), "copy across widths is refused");
+    // the widths, not the byte counts, are the invariant: (1,2) and (2,1) pack a cell-head to the same total,
+    // and an image of one pair is refused by the other even where a payload size could coincide
+    Fixture w12(6, 0, 1, 2), w21(6, 0, 2, 1);
+    w12.fill(13);
+    w21.fill(13);
+    ConversationKv img12;
+    check(conversation_kv_save(img12, w12.state, g, 8, true, err), "save at 1/2");
+    check(kv_tq_key_bytes_per_head(g.head_dim, 1) + kv_tq_value_bytes_per_head(g.head_dim, 2) ==
+              kv_tq_key_bytes_per_head(g.head_dim, 2) + kv_tq_value_bytes_per_head(g.head_dim, 1),
+          "the width pairs collide per cell-head");
+    check(!conversation_kv_restore(img12, w21.state, g, 8, true, err), "an equal-total image of another pair is refused");
+    check(conversation_kv_restore(img12, w12.state, g, 8, true, err), "the image still restores into its own widths");
+    cudaFree(base);
+    qsa_set_kv_turboquant(false);
+    qsa_set_kv_turboquant_bits(TQ_K_BITS, TQ_V_BITS);
+}
 }
 
 int main() {
@@ -529,6 +581,7 @@ int main() {
     ring_pages();
     grouped_streams(false);
     grouped_streams(true);
+    tq_widths();
     for (int fmt : std::array<int,6>{kKvF16,kKvInt8,kKvQ4,3,5,6}) for (int mode : {0,1,2}) {
         if ((fmt==3 || fmt==5 || fmt==6) && mode!=0) continue;
         Fixture f(fmt,mode);
@@ -621,10 +674,11 @@ int main() {
     }
     for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {0,1}) for (int experts : {256,512})
         full_session(fmt,mode,experts);
-    for (int experts : {256,512}) {
+    for (int experts : {256, 512}) {
         full_session(3,0,experts);
         full_session(5,0,experts);
         full_session(6,0,experts);
+        full_session(6,0,experts,3,8);   // non-default widths through the whole-session disk round trip
     }
     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
 }

@@ -147,6 +147,8 @@ ConversationSource image_source(const SavedConversation& img) {
         k.pooled_rows = kv.pooled_rows;
         k.idx_dim = kv.idx_dim;
         k.held_from = kv.held_from;
+        k.tq_k_bits = kv.tq_k_bits;
+        k.tq_v_bits = kv.tq_v_bits;
         k.parts = {buffer_bytes(kv.k), buffer_bytes(kv.v), buffer_bytes(kv.k_scale), buffer_bytes(kv.v_scale),
                    buffer_bytes(kv.pooled)};
         s.kv.push_back(std::move(k));

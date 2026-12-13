@@ -121,9 +121,9 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool k8v5, bool tq, bo
         const uint64_t rows = (uint64_t) pages * s.page_size * s.n_head_kv;
         return rows * basalt::kernels::kv_k8v5_bytes_per_head((int) s.head_dim) + 64;
     }
-    if (tq) {   // TurboQuant: the 2-bit K codes + QJL signs plus the 4-bit V groups (kv_turboquant.hpp)
+    if (tq) {   // TurboQuant: the K codes + QJL signs plus the V groups, at the configured widths (kv_turboquant.hpp)
         const uint64_t rows = (uint64_t) pages * s.page_size * s.n_head_kv;
-        return rows * basalt::kernels::kv_tq_bytes_per_head(s.head_dim) + 64;
+        return rows * basalt::kernels::kv_tq_bytes_per_head(s.head_dim, g_kv_tq_k_bits, g_kv_tq_v_bits) + 64;
     }
     if (hybrid) {   // K8V4: the INT8 K half (codes + scales) plus the Q4_0 V half (kv_q4.hpp's rotation)
         const uint64_t rows = (uint64_t) pages * s.page_size * s.n_head_kv;

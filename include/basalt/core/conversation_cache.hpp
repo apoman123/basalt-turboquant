@@ -301,6 +301,8 @@ struct ConversationKv {
     /// A draft layer whose pages may hold another sequence's cells below some cell: the first cell they hold as
     /// written (-1: not known; such an image proves no draft window)
     int64_t held_from = -1;
+    /// TurboQuant's K/V code widths at capture (0: not TurboQuant, or unspecified - a reader defaults them)
+    int tq_k_bits = 0, tq_v_bits = 0;
     ConversationBuffer k, v, k_scale, v_scale, pooled;
     size_t bytes() const {
         return k.bytes() + v.bytes() + k_scale.bytes() + v_scale.bytes() + pooled.bytes();

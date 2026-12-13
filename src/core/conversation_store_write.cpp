@@ -605,6 +605,8 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         for (int k = 0; k < 4; ++k) r.meta[k] = (int64_t) rates[i].cell[k];
         r.meta[4] = (int64_t) rates[i].row;
         r.meta[5] = kv.cells;
+        r.meta[6] = kv.tq_k_bits;   // TurboQuant's widths; 0 when not TurboQuant (a reader defaults 0)
+        r.meta[7] = kv.tq_v_bits;
         for (int k = 0; k < 5; ++k) {
             const ConversationBytes& buf = kv.parts[(size_t) k];
             // with no blocks the rates are not needed: the whole buffer is the tail

@@ -3,6 +3,9 @@
 // orders (one value per lane, the xor-shuffle tree, the serial warp-partial sum, the serial fma columns) and
 // the kernels' explicit IEEE ops (__fmul_rn/__fsub_rn/__fadd_rn), so codes, signs, norms, the folded keys and
 // the dequantized values must agree to the last bit.
+// The run is parameterized by the K/V code widths (--tq-k-bits/--tq-v-bits select 1, 2, 3, 4 or 8): by
+// default every selectable width runs at least once in both K and V (--all runs every combination, --k N --v M
+// one). Groups:
 //   1. the step append (K row + V row) vs the host packers, over cells covering zeros, a constant, subnormals,
 //      a large value and an asymmetric range;
 //   2. the prompt batch packer vs the same references;
@@ -25,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace k = basalt::kernels;
@@ -40,8 +44,10 @@ template <typename T> T* dalloc(size_t n) {
     ck(cudaMemset(p, 0, n * sizeof(T) + 64), "memset");
     return p;
 }
+// The widths the run in flight packs and gathers at: report() labels every group with them.
+int g_k_bits = k::TQ_K_BITS, g_v_bits = k::TQ_V_BITS;
 void report(int group, const char* name, bool ok, const char* fmt, double a, double b) {
-    std::printf("[%d/7] %s: %s", group, name, ok ? "PASS" : "FAIL");
+    std::printf("[k=%d v=%d] [%d/7] %s: %s", g_k_bits, g_v_bits, group, name, ok ? "PASS" : "FAIL");
     if (fmt != nullptr) std::printf(fmt, a, b);
     std::printf("\n");
     if (!ok) g_fail = 1;
@@ -102,15 +108,30 @@ void device_order_matvec(const float* S, const float* v, float* out, int d) {
     }
 }
 
-// The K packer of kv_turboquant.cu, bit for bit.
-void quantize_tq_key_host(const float* x, const float* S, const float* centroids, const float* boundaries, int d,
-                          std::vector<uint8_t>& row) {
+// The K packer of tq_quant_key_stage, bit for bit, at any selectable width. The code lookup is the 2-bit
+// comparison chain at k=2 and the binary search over the codebook's boundaries otherwise (tq_code_of); the
+// codes pack through tq_set_code_bits (the kernel's per-width switch writes the same bits), the signs through
+// tq_set_sign, and the two fp16 norms follow the codes and signs at the width-dependent offsets.
+void quantize_tq_key_host(const float* x, const float* S, const float* centroids, const float* boundaries,
+                          int k_bits, int d, std::vector<uint8_t>& row) {
     const float norm = std::sqrt(device_order_sum_sq(x, d));
     std::vector<int> codes((size_t) d);
     std::vector<float> r((size_t) d);
+    const int n_boundaries = (1 << k_bits) - 1;
     for (int j = 0; j < d; ++j) {
         const float u = x[j] / norm;
-        const int code = (u < boundaries[0]) ? 0 : (u < boundaries[1]) ? 1 : (u < boundaries[2]) ? 2 : 3;
+        int code;
+        if (k_bits == 2) {
+            code = (u < boundaries[0]) ? 0 : (u < boundaries[1]) ? 1 : (u < boundaries[2]) ? 2 : 3;
+        } else {
+            int lo = 0, hi = n_boundaries;   // tq_code_of's binary search, bit for bit
+            while (lo < hi) {
+                const int mid = (lo + hi) >> 1;
+                if (u < boundaries[mid]) hi = mid;
+                else lo = mid + 1;
+            }
+            code = lo;
+        }
         codes[(size_t) j] = code;
         const float kh = norm * centroids[code];
         r[(size_t) j] = x[j] - kh;
@@ -119,54 +140,64 @@ void quantize_tq_key_host(const float* x, const float* S, const float* centroids
     std::vector<float> sv((size_t) d);
     device_order_matvec(S, r.data(), sv.data(), d);
 
-    row.assign((size_t) (d / 4 + d / 8 + 4), 0);
-    for (int j = 0; j < d; ++j) {
-        const uint8_t shift = (uint8_t) (2 * (j % 4));
-        row[j / 4] |= (uint8_t) ((codes[(size_t) j] & 3) << shift);
-        row[d / 4 + j / 8] |= (uint8_t) (sv[(size_t) j] >= 0.0f ? (1u << (j % 8)) : 0);
-    }
+    const size_t code_bytes = (size_t) d * (size_t) k_bits / 8;
+    row.assign(code_bytes + d / 8 + 4, 0);
+    for (int j = 0; j < d; ++j) k::tq_set_code_bits(row.data(), j, codes[(size_t) j], k_bits);
+    for (int j = 0; j < d; ++j) k::tq_set_sign(row.data() + code_bytes, j, sv[(size_t) j] >= 0.0f);
     const uint16_t nb = k::f16_from_f32(norm), rb = k::f16_from_f32(res_norm);
-    std::memcpy(row.data() + d / 4 + d / 8, &nb, 2);
-    std::memcpy(row.data() + d / 4 + d / 8 + 2, &rb, 2);
+    std::memcpy(row.data() + code_bytes + d / 8, &nb, 2);
+    std::memcpy(row.data() + code_bytes + d / 8 + 2, &rb, 2);
 }
 
-// The V packer of kv_turboquant.cu, bit for bit: quantizing against the STORED fp16 d and m, ties to even.
-void quantize_tq_value_host(const float* x, int d, std::vector<uint8_t>& row) {
-    row.assign((size_t) (d / 32) * 20, 0);
+// The V packer of tq_quant_value_stage, bit for bit, at any selectable width: quantizing against the STORED
+// fp16 d and m, ties to even. levels = 2^v_bits; d = fp16((max - min) / (levels - 1)), m = fp16(min); the
+// group is 4 + 4*v_bits bytes and its codes pack through tq_set_code_bits (v=4's paired-nibble byte, v=8's
+// one byte per value and the {1,2,3} bit arrays are all that layout).
+void quantize_tq_value_host(const float* x, int v_bits, int d, std::vector<uint8_t>& row) {
+    const int levels = 1 << v_bits;
+    const size_t gbytes = k::tq_v_group_bytes(v_bits);
+    row.assign((size_t) (d / 32) * gbytes, 0);
     for (int g = 0; g < d / 32; ++g) {
         float mn = x[g * 32], mx = x[g * 32];
         for (int i = 1; i < 32; ++i) {
             mn = std::min(mn, x[g * 32 + i]);
             mx = std::max(mx, x[g * 32 + i]);
         }
-        const uint16_t db = k::f16_from_f32((mx - mn) / 15.0f), mb = k::f16_from_f32(mn);
+        const uint16_t db = k::f16_from_f32((mx - mn) / (float) (levels - 1)), mb = k::f16_from_f32(mn);
         const float df = k::f32_from_f16(db), mf = k::f32_from_f16(mb);
-        uint8_t* grp = row.data() + (size_t) g * 20;
+        uint8_t* grp = row.data() + (size_t) g * gbytes;
         std::memcpy(grp, &db, 2);
         std::memcpy(grp + 2, &mb, 2);
         for (int i = 0; i < 32; ++i) {
             int q = 0;
             if (df > 0.0f) {
                 q = (int) std::nearbyint((x[g * 32 + i] - mf) / df);
-                q = std::max(0, std::min(15, q));
+                q = std::max(0, std::min(levels - 1, q));
             }
-            grp[4 + i / 2] |= (uint8_t) ((q & 15) << (4 * (i % 2)));
+            k::tq_set_code_bits(grp + 4, i, q, v_bits);
         }
     }
 }
 }  // namespace
 
-int main() {
-    std::printf("=== Running kv_turboquant_parity test ===\n");
+// One width run: the seven groups over a fresh fixture, pool and codebook at (k_bits, v_bits). False when any
+// group failed.
+bool run_parity(int k_bits, int v_bits) {
+    const int before = g_fail;
+    g_k_bits = k_bits;
+    g_v_bits = v_bits;
+    std::printf("--- K %d-bit codes, V %d-bit values ---\n", k_bits, v_bits);
+    std::mt19937 rng(23);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
     k::QsaShapes s = k::qsa_real_shapes();
     s.page_size = 4;
     const int H = (int) s.n_head_kv, D = (int) s.head_dim, P = (int) s.page_size;
     const int QH = (int) s.n_head;
     const int pages = 16, cells = pages * P;
-    const int64_t k_row = (int64_t) k::kv_tq_key_bytes_per_head(D);
-    const int64_t v_row = (int64_t) k::kv_tq_value_bytes_per_head(D);
-    std::mt19937 rng(23);
-    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const int64_t k_row = (int64_t) k::kv_tq_key_bytes_per_head(D, k_bits);
+    const int64_t v_row = (int64_t) k::kv_tq_value_bytes_per_head(D, v_bits);
+    const size_t code_bytes = (size_t) D * (size_t) k_bits / 8;   // one K row's code region
+    const size_t v_gbytes = k::tq_v_group_bytes(v_bits);          // one V group
 
     // ---- fixtures and the per-layer constants
     std::vector<int32_t> table(pages);
@@ -198,10 +229,10 @@ int main() {
     }
 
     k::TqCodebook cb{};
-    k::tq_lloyd_max_codebook(D, cb);
-    float centroids[4], boundaries[3];
-    for (int i = 0; i < 4; ++i) centroids[i] = (float) cb.centroids[i];
-    for (int i = 0; i < 3; ++i) boundaries[i] = (float) cb.boundaries[i];
+    k::tq_lloyd_max_codebook(D, cb, k_bits);
+    std::vector<float> centroids((size_t) 1 << k_bits), boundaries((size_t) (1 << k_bits) - 1);
+    for (size_t i = 0; i < centroids.size(); ++i) centroids[i] = (float) cb.centroids[i];
+    for (size_t i = 0; i < boundaries.size(); ++i) boundaries[i] = (float) cb.boundaries[i];
     const float qjl_scale = k::tq_qjl_scale(D);
     std::vector<float> S_host((size_t) D * D);
     k::tq_qjl_matrix(S_host.data(), D, 12345);
@@ -209,17 +240,19 @@ int main() {
     ck(cudaMemcpy(d_S, S_host.data(), S_host.size() * 4, cudaMemcpyHostToDevice), "S");
     k::TqLayerConsts consts;
     consts.S = d_S;
-    std::memcpy(consts.centroids, centroids, sizeof centroids);
-    std::memcpy(consts.boundaries, boundaries, sizeof boundaries);
+    std::memcpy(consts.centroids, centroids.data(), centroids.size() * sizeof(float));
+    std::memcpy(consts.boundaries, boundaries.data(), boundaries.size() * sizeof(float));
     consts.qjl_scale = qjl_scale;
+    consts.k_bits = k_bits;
+    consts.v_bits = v_bits;
 
     // ---- host references: pack every (cell, head) row
     std::vector<std::vector<uint8_t>> rk((size_t) cells * H), rv((size_t) cells * H);
     for (int c = 0; c < cells; ++c)
         for (int h = 0; h < H; ++h) {
-            quantize_tq_key_host(&Krot[((size_t) c * H + h) * D], S_host.data(), centroids, boundaries, D,
-                                 rk[(size_t) c * H + h]);
-            quantize_tq_value_host(&Vrot[((size_t) c * H + h) * D], D, rv[(size_t) c * H + h]);
+            quantize_tq_key_host(&Krot[((size_t) c * H + h) * D], S_host.data(), centroids.data(),
+                                 boundaries.data(), k_bits, D, rk[(size_t) c * H + h]);
+            quantize_tq_value_host(&Vrot[((size_t) c * H + h) * D], v_bits, D, rv[(size_t) c * H + h]);
         }
 
     uint8_t* d_k = dalloc<uint8_t>((size_t) cells * H * k_row);
@@ -308,24 +341,25 @@ int main() {
             for (int h = 0; h < H; ++h) {
                 const auto& kr = rk[(size_t) c * H + h];
                 const auto& vr = rv[(size_t) c * H + h];
-                const uint16_t* knorm = reinterpret_cast<const uint16_t*>(kr.data() + D / 4 + D / 8);
+                const uint16_t* knorm = reinterpret_cast<const uint16_t*>(kr.data() + code_bytes + D / 8);
                 const float norm = k::f32_from_f16(knorm[0]), res_norm = k::f32_from_f16(knorm[1]);
                 const float qjl = qjl_scale * res_norm;
                 std::vector<float> signs((size_t) D);
-                for (int d = 0; d < D; ++d) signs[(size_t) d] = k::tq_sign_at(kr.data() + D / 4, d);
+                for (int d = 0; d < D; ++d) signs[(size_t) d] = k::tq_sign_at(kr.data() + code_bytes, d);
                 for (int d = 0; d < D; ++d) {
                     float corr = 0.0f;
                     for (int j = 0; j < D; ++j) corr = std::fma(S_host[(size_t) j * D + d], signs[(size_t) j], corr);
-                    const int code = k::tq_code_at(kr.data(), d);
-                    const float mse_part = norm * centroids[code];
+                    const int code = k::tq_code_at_bits(kr.data(), d, k_bits);
+                    const float mse_part = norm * centroids[(size_t) code];
                     const float want = k::f16_from_f32(mse_part + qjl * corr);
                     const uint16_t got_k = h_ksc[((size_t) c * H + h) * D + d];
                     if (got_k != want) ++gather_bad;
                     const int g = d / 32, e = d % 32;
+                    const uint8_t* grp = vr.data() + (size_t) g * v_gbytes;
                     uint16_t db, mb;
-                    std::memcpy(&db, vr.data() + (size_t) g * 20, 2);
-                    std::memcpy(&mb, vr.data() + (size_t) g * 20 + 2, 2);
-                    const int qcode = (vr[(size_t) g * 20 + 4 + e / 2] >> (4 * (e % 2))) & 15;
+                    std::memcpy(&db, grp, 2);
+                    std::memcpy(&mb, grp + 2, 2);
+                    const int qcode = k::tq_code_at_bits(grp + 4, e, v_bits);
                     const float vval = k::f32_from_f16(db) * (float) qcode + k::f32_from_f16(mb);
                     const uint16_t want_v = k::f16_from_f32(vval);
                     if (h_vsc[((size_t) c * H + h) * D + d] != want_v) ++gather_bad;
@@ -372,9 +406,11 @@ int main() {
             ck(cudaMemcpy(d_Si, S_i.data(), S_i.size() * 4, cudaMemcpyHostToDevice), "S_i");
             k::TqLayerConsts ci;
             ci.S = d_Si;
-            std::memcpy(ci.centroids, centroids, sizeof centroids);
-            std::memcpy(ci.boundaries, boundaries, sizeof boundaries);
+            std::memcpy(ci.centroids, centroids.data(), centroids.size() * sizeof(float));
+            std::memcpy(ci.boundaries, boundaries.data(), boundaries.size() * sizeof(float));
             ci.qjl_scale = qjl_scale;
+            ci.k_bits = k_bits;
+            ci.v_bits = v_bits;
             std::vector<float> keys((size_t) nKeys * H * D), qk((size_t) nKeys * D);
             for (auto& x : keys) x = nd(rng) * 2.0f;
             for (auto& x : qk) x = nd(rng);
@@ -505,7 +541,7 @@ int main() {
             std::vector<int32_t> idsv((size_t) fc);
             for (int i = 0; i < fc; ++i) idsv[(size_t) i] = i;
             int32_t* d_idsv = dalloc<int32_t>(fc);
-            ck(cudaMemcpy(d_idsv, idsv.data(), fc * 4, cudaMemcpyHostToDevice), "idsv");
+            ck(cudaMemcpy(d_idsv, idsv.data(), idsv.size() * 4, cudaMemcpyHostToDevice), "idsv");
             int32_t stv[k::kStepCount];
             k::qsa_step_fill(stv, fc - 1, s);
             stv[k::kStepWidth] = fc;
@@ -609,7 +645,7 @@ int main() {
         std::vector<int32_t> gtab(gpages);
         for (int i = 0; i < gpages; ++i) gtab[i] = i;
         int32_t* d_gtab = dalloc<int32_t>(gpages);
-        ck(cudaMemcpy(d_gtab, gtab.data(), gtab.size() * 4, cudaMemcpyHostToDevice), "gtab");
+        ck(cudaMemcpy(d_gtab, gtab.data(), gpages * 4, cudaMemcpyHostToDevice), "gtab");
         uint8_t *d_gk = dalloc<uint8_t>((size_t) cap * H * k_row), *d_gv = dalloc<uint8_t>((size_t) cap * H * v_row);
         // batch 1: the fixture's first 64 cells (already rotated, references rk/rv); batch 2: 64 fresh rows
         k::kv_append_turboquant(d_gk, d_gv, d_gtab, 0, 64, d_K, d_V, s, consts, nullptr);
@@ -633,9 +669,9 @@ int main() {
                 const std::vector<float>& src = c < 64 ? Krot : K2rot;
                 const std::vector<float>& srcv = c < 64 ? Vrot : V2rot;
                 const size_t b = c < 64 ? (size_t) c : (size_t) (c - 64);
-                quantize_tq_key_host(&src[(b * H + h) * D], S_host.data(), centroids, boundaries, D,
-                                     rk2[(size_t) c * H + h]);
-                quantize_tq_value_host(&srcv[(b * H + h) * D], D, rv2[(size_t) c * H + h]);
+                quantize_tq_key_host(&src[(b * H + h) * D], S_host.data(), centroids.data(), boundaries.data(),
+                                     k_bits, D, rk2[(size_t) c * H + h]);
+                quantize_tq_value_host(&srcv[(b * H + h) * D], v_bits, D, rv2[(size_t) c * H + h]);
             }
         // the pool bytes, then one gather spanning both appends
         int grow_bad = 0;
@@ -674,23 +710,24 @@ int main() {
                 for (int h = 0; h < H; ++h) {
                     const auto& kr = rk2[(size_t) c * H + h];
                     const auto& vr = rv2[(size_t) c * H + h];
-                    const uint16_t* knorm = reinterpret_cast<const uint16_t*>(kr.data() + D / 4 + D / 8);
+                    const uint16_t* knorm = reinterpret_cast<const uint16_t*>(kr.data() + code_bytes + D / 8);
                     const float norm = k::f32_from_f16(knorm[0]), res_norm = k::f32_from_f16(knorm[1]);
                     const float qjl = qjl_scale * res_norm;
                     std::vector<float> signs((size_t) D);
-                    for (int d = 0; d < D; ++d) signs[(size_t) d] = k::tq_sign_at(kr.data() + D / 4, d);
+                    for (int d = 0; d < D; ++d) signs[(size_t) d] = k::tq_sign_at(kr.data() + code_bytes, d);
                     for (int d = 0; d < D; ++d) {
                         float corr = 0.0f;
                         for (int j = 0; j < D; ++j)
                             corr = std::fma(S_host[(size_t) j * D + d], signs[(size_t) j], corr);
-                        const int code = k::tq_code_at(kr.data(), d);
-                        const float want = k::f16_from_f32(norm * centroids[code] + qjl * corr);
+                        const int code = k::tq_code_at_bits(kr.data(), d, k_bits);
+                        const float want = k::f16_from_f32(norm * centroids[(size_t) code] + qjl * corr);
                         if (h_ksc[((size_t) c * H + h) * D + d] != want) ++grow_bad;
                         const int g = d / 32, e = d % 32;
+                        const uint8_t* grp = vr.data() + (size_t) g * v_gbytes;
                         uint16_t db, mb;
-                        std::memcpy(&db, vr.data() + (size_t) g * 20, 2);
-                        std::memcpy(&mb, vr.data() + (size_t) g * 20 + 2, 2);
-                        const int qcode = (vr[(size_t) g * 20 + 4 + e / 2] >> (4 * (e % 2))) & 15;
+                        std::memcpy(&db, grp, 2);
+                        std::memcpy(&mb, grp + 2, 2);
+                        const int qcode = k::tq_code_at_bits(grp + 4, e, v_bits);
                         const float vval = k::f32_from_f16(db) * (float) qcode + k::f32_from_f16(mb);
                         if (h_vsc[((size_t) c * H + h) * D + d] != k::f16_from_f32(vval)) ++grow_bad;
                     }
@@ -702,6 +739,43 @@ int main() {
         cudaFree(d_gids); cudaFree(d_gst); cudaFree(d_gksc); cudaFree(d_gvsc);
     }
 
-    std::printf(g_fail ? "kv_turboquant_parity: FAIL\n" : "kv_turboquant_parity: PASS\n");
-    return g_fail;
+    return g_fail == before;
+}
+
+int main(int argc, char** argv) {
+    std::printf("=== Running kv_turboquant_parity test ===\n");
+    // The widths to run: the default set covers every selectable width in both K and V; --all runs every
+    // combination; --k N --v M runs the one combination (unset sides keep their defaults).
+    int k_only = 0, v_only = 0;
+    bool all = false;
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--all")) all = true;
+        else if (!std::strcmp(argv[i], "--k") && i + 1 < argc) k_only = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--v") && i + 1 < argc) v_only = std::atoi(argv[++i]);
+        else {
+            std::fprintf(stderr, "usage: kv_turboquant_parity [--all] [--k 1|2|3|4|8] [--v 1|2|3|4|8]\n");
+            return 2;
+        }
+    }
+    const auto valid = [](int b) { return b == 1 || b == 2 || b == 3 || b == 4 || b == 8; };
+    if ((k_only && !valid(k_only)) || (v_only && !valid(v_only))) {
+        std::fprintf(stderr, "widths must be 1, 2, 3, 4 or 8\n");
+        return 2;
+    }
+    std::vector<std::pair<int, int>> combos;
+    if (k_only || v_only)
+        combos.push_back({k_only ? k_only : k::TQ_K_BITS, v_only ? v_only : k::TQ_V_BITS});
+    else if (all) {
+        for (int kb : {1, 2, 3, 4, 8})
+            for (int vb : {1, 2, 3, 4, 8}) combos.push_back({kb, vb});
+    } else
+        combos = {{2, 4}, {1, 1}, {3, 8}, {8, 3}, {4, 2}};
+    int runs_bad = 0;
+    for (const auto& [kb, vb] : combos)
+        if (!run_parity(kb, vb)) ++runs_bad;
+    if (runs_bad)
+        std::printf("kv_turboquant_parity: FAIL (%d of %zu width runs failed)\n", runs_bad, combos.size());
+    else
+        std::printf("kv_turboquant_parity: PASS (%zu width runs)\n", combos.size());
+    return runs_bad != 0;
 }

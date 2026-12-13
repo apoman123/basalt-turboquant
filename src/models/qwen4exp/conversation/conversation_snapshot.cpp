@@ -43,11 +43,6 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
         error = "conversation snapshot: TurboQuant requires an identity layout and distinct format flags";
         return false;
     }
-    if (st.kv_tq && (st.tq.k_bits != 2 || st.tq.v_bits != 4)) {
-        error = "conversation snapshot: TurboQuant snapshots require the default 2/4 K/V widths; non-default "
-                "--tq-k-bits/--tq-v-bits are not yet supported for snapshot persistence";
-        return false;
-    }
     const auto s = basalt::kernels::qsa_real_shapes();
     const bool int8_keys = st.kv_int8 || st.kv_hybrid;
     if (g.n_head_kv <= 0 || g.head_dim <= 0 || g.head_dim > INT32_MAX || g.idx_key_dim <= 0 ||
@@ -58,14 +53,16 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     }
     const int64_t cells = ((upto + s.page_size - 1) / s.page_size) * s.page_size;
     const size_t per = st.kv_k8v5 ? (size_t) basalt::kernels::kv_k8v5_key_bytes_per_head(g.head_dim)
-                      : st.kv_tq ? (size_t) basalt::kernels::kv_tq_key_bytes_per_head(g.head_dim)
+                      : st.kv_tq ? (size_t) basalt::kernels::kv_tq_key_bytes_per_head(g.head_dim, st.tq.k_bits)
                       : st.kv_q4 ? (size_t) basalt::kernels::kv_q4_bytes_per_head((int) g.head_dim)
                                  : (size_t) g.head_dim * (int8_keys ? 1 : 2);
     // Include the moving spare row, not only completed blocks. The checkpoint
     // restore reconstructs that row when rewinding to an earlier prefix.
     const int64_t pooled = index && upto > 0 ? upto / s.idx_block + 1 : 0;
     // Format 3 identifies snapshot K8V4 only; never pass it to the block movers.  Format 6 is TurboQuant's
-    // (2-bit K codes + QJL signs, 4-bit V).  Rotated INT8 K/V (KV_ROT=1) is another format too (+16): its bytes mean
+    // (K codes + QJL signs, V scalars); its selectable widths travel with the image (tq_k_bits/tq_v_bits,
+    // persisted in the store's K/V rate metadata), so a snapshot never restores into a state of different widths.
+    // Rotated INT8 K/V (KV_ROT=1) is another format too (+16): its bytes mean
     // nothing to a state that does not rotate, so a snapshot or prompt checkpoint taken with the rotation never
     // restores into one without it, nor the reverse.  (NVFP4 is always rotated: nothing to tell apart; K8V5 and
     // TurboQuant store rotated pools and unrotate in attention: nothing to tell apart either; without the rotation
@@ -99,7 +96,7 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
         l.value_scales = 0;
     } else if (st.kv_tq) {
         if (!product(l.value_data, {(uint64_t) cells, (uint64_t) g.n_head_kv,
-                                   basalt::kernels::kv_tq_value_bytes_per_head(g.head_dim)})) {
+                                   basalt::kernels::kv_tq_value_bytes_per_head(g.head_dim, st.tq.v_bits)})) {
             error = "conversation snapshot: TurboQuant V byte count overflow";
             return false;
         }
@@ -270,6 +267,8 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     image.pooled_rows = l.pooled_rows;
     image.idx_dim = g.idx_key_dim;
     image.held_from = -1;   // a draft store's save sets it
+    image.tq_k_bits = st.kv_tq ? st.tq.k_bits : 0;
+    image.tq_v_bits = st.kv_tq ? st.tq.v_bits : 0;
     const auto src = pools(st);
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
@@ -308,6 +307,18 @@ bool conversation_kv_validate(const ConversationKv& image, const std::array<uint
         error = "conversation snapshot: incompatible K/V geometry";
         return false;
     }
+    if (st.kv_tq) {
+        // An image from before widths travelled carries 0, which was the default width then (and the only one
+        // snapshotting supported).
+        const int ik = image.tq_k_bits ? image.tq_k_bits : basalt::kernels::TQ_K_BITS;
+        const int iv = image.tq_v_bits ? image.tq_v_bits : basalt::kernels::TQ_V_BITS;
+        if (ik != st.tq.k_bits || iv != st.tq.v_bits) {
+            error = "conversation snapshot: TurboQuant K/V widths differ (" + std::to_string(ik) + "/" +
+                    std::to_string(iv) + " image vs " + std::to_string(st.tq.k_bits) + "/" +
+                    std::to_string(st.tq.v_bits) + " state)";
+            return false;
+        }
+    }
     for (size_t i = 0; i < sizes.size(); ++i)
         if (payload[i] != sizes[i]) { error = "conversation snapshot: invalid K/V payload size"; return false; }
     const auto dst = pools(st);
@@ -328,6 +339,8 @@ bool conversation_kv_source(ConversationKvSource& out, const QsaState& st, const
     out.pooled_rows = l.pooled_rows;
     out.idx_dim = g.idx_key_dim;
     out.held_from = -1;   // a draft store's source sets it
+    out.tq_k_bits = st.kv_tq ? st.tq.k_bits : 0;
+    out.tq_v_bits = st.kv_tq ? st.tq.v_bits : 0;
     const auto src = pools(st);
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     for (size_t i = 0; i < sizes.size(); ++i) {
@@ -463,6 +476,12 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         a.data != b.data || a.scales != b.scales || a.pooled != b.pooled || a.value_data != b.value_data ||
         a.value_scales != b.value_scales) {
         error = "conversation snapshot: the two sessions' K/V layouts differ";
+        return false;
+    }
+    // Byte counts alone prove no widths: some pairs pack a cell-head identically ((1,2) and (2,1) alike), so
+    // the widths themselves must match.
+    if (from.kv_tq && (from.tq.k_bits != to.tq.k_bits || from.tq.v_bits != to.tq.v_bits)) {
+        error = "conversation snapshot: the two sessions' TurboQuant K/V widths differ";
         return false;
     }
     const auto src = pools(from);

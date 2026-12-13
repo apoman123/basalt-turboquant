@@ -234,6 +234,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
             k.format = kv.format; k.heads = kv.heads; k.head_dim = kv.head_dim; k.page_size = kv.page_size;
             k.idx_dim = kv.idx_dim;
             k.held_from = kv.held_from;
+            k.tq_k_bits = kv.tq_k_bits; k.tq_v_bits = kv.tq_v_bits;
             if (kv.page_size > 0 && P > std::numeric_limits<int64_t>::max() - (kv.page_size - 1)) {
                 error = "conversation store: K/V cell count overflows";
                 return false;
@@ -387,9 +388,13 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
             if (s.index >= (uint32_t) h.n_kv) return fail("a K/V layer out of range", SIZE_MAX);
             if (s.meta[0] < 0 || s.meta[1] < 0 || s.meta[2] < 0 || s.meta[3] < 0 || s.meta[4] < 0)
                 return fail("bad K/V rates", SIZE_MAX);
+            if (s.meta[6] < 0 || s.meta[7] < 0) return fail("bad K/V rates", SIZE_MAX);
             Rate& r = rates[s.index];
             for (int b = 0; b < 4; ++b) r.cell[b] = (uint64_t) s.meta[b];
             r.row = (uint64_t) s.meta[4];
+            // TurboQuant's widths; a file from before they travelled carries 0, which a reader defaults.
+            img.kv[s.index].tq_k_bits = (int) s.meta[6];
+            img.kv[s.index].tq_v_bits = (int) s.meta[7];
             rated[s.index] = 1;
         }
     }

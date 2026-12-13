@@ -30,6 +30,8 @@ struct ConversationKvSource {
     int format = 0;
     int64_t cells = 0, heads = 0, head_dim = 0, page_size = 0, pooled_rows = 0, idx_dim = 0;
     int64_t held_from = -1;   ///< as ConversationKv::held_from
+    /// TurboQuant's K/V code widths at capture (0: not TurboQuant, or unspecified - a reader defaults them)
+    int tq_k_bits = 0, tq_v_bits = 0;
     std::array<ConversationBytes, 5> parts;
     bool shared = false;
 };
