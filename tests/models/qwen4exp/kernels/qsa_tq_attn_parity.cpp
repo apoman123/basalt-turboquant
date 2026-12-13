@@ -3,12 +3,14 @@
 // The decode kernel's mode 8 is the engine's TurboQuant attention path (decode, and prefill through the
 // fallback the prompt kernels decline): scores from the 2-bit Lloyd-Max codes, the QJL signs against the S*q'
 // sketch and the row's stored fp16 norms; values from the 4-bit groups. This checks:
-//   [1/5] the step form against a host reference over the SAME pool bytes (the QJL score formula), on the edge
+//   [1/7] the step form against a host reference over the SAME pool bytes (the QJL score formula), on the edge
 //         cells and on a random-cell selection, and bounded against the true fp32 attention (fidelity, reported);
-//   [2/5] the batched form with per-query widths (the verify window's call shape);
-//   [3/5] the prompt fallback's shape: a causal-prefix batch over a 64-token prompt;
-//   [4/5] page_size 1/4/512 and a permuted page table: output bitwise identical to the base fixture;
-//   [5/5] mode 8 against mode 0 (fp16 pools) on the same KV: the relative error, reported.
+//   [2/7] the batched form with per-query widths (the verify window's call shape);
+//   [3/7] the prompt fallback's shape: a causal-prefix batch over a 64-token prompt;
+//   [4/7] page_size 1/4/512 and a permuted page table: output bitwise identical to the base fixture;
+//   [5/7] mode 8 against mode 0 (fp16 pools) on the same KV: the relative error, reported.
+//   [6/7] graph capture + replay of the step append: the graph's bytes equal two direct appends'.
+//   [7/7] the segmented form (the batch-record window's call): per-row slots over the same pools.
 // The edge cells (zeros, a constant, subnormals, a large value, an asymmetric range) stay in every pool - their
 // read/write path is proven bitwise by kv_turboquant_parity - but the fidelity comparisons select random cells
 // only: an adversarial row like the large-value cell has a residual as long as the key itself, so the QJL score
@@ -18,6 +20,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_turboquant.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 
 #include <cuda_runtime.h>
 
@@ -239,7 +242,7 @@ int main() {
     float* d_scr = dalloc<float>(k::qsa_decode_attn_scratch_floats(cells, s) + 16);
     float* d_attn = dalloc<float>((size_t) QH * D);
 
-    // [1/5] the step form: edge-inclusive gate, then the random-cell gate and the fidelity report
+    // [1/7] the step form: edge-inclusive gate, then the random-cell gate and the fidelity report
     k::qsa_decode_attn_step(d_q, pools, d_ids_all, d_step_all, cells, s, d_scr, d_attn, nullptr);
     k::fwht256_inplace_cuda(d_attn, QH, nullptr);
     ck(cudaDeviceSynchronize(), "attn sync");
@@ -249,7 +252,7 @@ int main() {
     double max_all = 0.0;
     for (size_t i = 0; i < h_attn.size(); ++i) max_all = std::max(max_all, (double) std::fabs(h_attn[i] - ref_deq[i]));
     const bool aok = max_all < 5e-3;
-    std::printf("[1/5] step attention (mode 8, all cells): %s (vs pool-bytes ref %.2e)\n", aok ? "PASS" : "FAIL",
+    std::printf("[1/7] step attention (mode 8, all cells): %s (vs pool-bytes ref %.2e)\n", aok ? "PASS" : "FAIL",
                 max_all);
     if (!aok) g_fail = 1;
     k::qsa_decode_attn_step(d_q, pools, d_ids_rand, d_step_rand, n_rand, s, d_scr, d_attn, nullptr);
@@ -268,13 +271,13 @@ int main() {
         ref_scale = std::max(ref_scale, (double) std::fabs(ref_tru[i]));
     }
     const bool rok = max_deq < 5e-3;
-    std::printf("[1/5] step attention (mode 8, random cells): %s (vs pool-bytes ref %.2e; vs true fp32 %.2e, "
+    std::printf("[1/7] step attention (mode 8, random cells): %s (vs pool-bytes ref %.2e; vs true fp32 %.2e, "
                 "relative %.2e)\n",
                 rok ? "PASS" : "FAIL", max_deq, max_true, max_true / ref_scale);
     if (!rok) g_fail = 1;
     if (max_true / ref_scale > 0.25) g_fail = 1;   // the fidelity sanity bound
 
-    // [2/5] the batched form with per-query widths (the verify window's exact call, record_qsa.cpp)
+    // [2/7] the batched form with per-query widths (the verify window's exact call, record_qsa.cpp)
     {
         const int nq = 3;
         std::vector<float> qb((size_t) nq * QH * D);   // the batch form reads one q row per query
@@ -310,12 +313,12 @@ int main() {
                     max_b = std::max(max_b, (double) std::fabs(h_at2[((size_t) i * QH + h) * D + d] - ref[(size_t) h * D + d]));
         }
         const bool bok = max_b < 5e-3;
-        std::printf("[2/5] batched attention (mode 8, per-query widths): %s (vs pool-bytes ref %.2e)\n",
+        std::printf("[2/7] batched attention (mode 8, per-query widths): %s (vs pool-bytes ref %.2e)\n",
                     bok ? "PASS" : "FAIL", max_b);
         if (!bok) g_fail = 1;
     }
 
-    // [3/5] the prompt fallback's shape: 64 queries, each attending to its causal prefix of random cells
+    // [3/7] the prompt fallback's shape: 64 queries, each attending to its causal prefix of random cells
     // (the prefix covers cells [edge, edge+t+1); edge cells stay out - see the file header)
     {
         const int T = 64;
@@ -353,12 +356,12 @@ int main() {
                     max_c = std::max(max_c, (double) std::fabs(h_at3[((size_t) t * QH + h) * D + d] - ref[(size_t) h * D + d]));
         }
         const bool cok = max_c < 5e-3;
-        std::printf("[3/5] prompt-fallback batch (causal prefixes, mode 8): %s (vs pool-bytes ref %.2e)\n",
+        std::printf("[3/7] prompt-fallback batch (causal prefixes, mode 8): %s (vs pool-bytes ref %.2e)\n",
                     cok ? "PASS" : "FAIL", max_c);
         if (!cok) g_fail = 1;
     }
 
-    // [4/5] page geometry invariance: the same selection at page_size 1, 512 and a permuted table at 4
+    // [4/7] page geometry invariance: the same selection at page_size 1, 512 and a permuted table at 4
     {
         struct Variant { int ps; bool perm; const char* name; };
         const Variant vars[] = {{1, false, "page_size 1"}, {512, false, "page_size 512"}, {P, true, "permuted table"}};
@@ -377,14 +380,14 @@ int main() {
             pv_pools.page_table = d_tv;
             float* d_at4 = dalloc<float>((size_t) QH * D);
             k::qsa_decode_attn_step(d_q, pv_pools, d_ids_rand, d_step_rand, n_rand, sv, d_scr, d_at4, nullptr);
-            // the kernel's output lives in the rotated domain; un-rotate exactly as [1/5] did, then the bytes
+            // the kernel's output lives in the rotated domain; un-rotate exactly as [1/7] did, then the bytes
             // must match the base fixture bit for bit (same cells, same order, same values)
             k::fwht256_inplace_cuda(d_at4, QH, nullptr);
             ck(cudaDeviceSynchronize(), "attn4 sync");
             std::vector<float> h_at4((size_t) QH * D);
             ck(cudaMemcpy(h_at4.data(), d_at4, h_at4.size() * 4, cudaMemcpyDeviceToHost), "at4");
             const bool same = h_at4 == golden;
-            std::printf("[4/5] %s: %s (bitwise vs the base fixture)\n", v.name, same ? "PASS" : "FAIL");
+            std::printf("[4/7] %s: %s (bitwise vs the base fixture)\n", v.name, same ? "PASS" : "FAIL");
             if (!same) g_fail = 1;
             cudaFree(d_at4);
             cudaFree(d_tv);
@@ -396,7 +399,7 @@ int main() {
         ck(cudaDeviceSynchronize(), "restore sync");
     }
 
-    // [5/5] mode 8 against mode 0 (fp16 pools over the same rotated rows), random cells: the quantization's
+    // [5/7] mode 8 against mode 0 (fp16 pools over the same rotated rows), random cells: the quantization's
     // effect on realistic data. The number itself is the fidelity evidence; the bound only catches garbage.
     {
         uint16_t* d_k16 = dalloc<uint16_t>((size_t) cells * H * D);
@@ -420,13 +423,165 @@ int main() {
         ck(cudaMemcpy(h_at5.data(), d_at5, h_at5.size() * 4, cudaMemcpyDeviceToHost), "at5");
         double max_d = 0.0, m0 = 1.0;
         for (size_t i = 0; i < h_at5.size(); ++i) {
-            max_d = std::max(max_d, (double) std::fabs(h_attn_r[i] - h_at5[i]));   // [1/5]'s mode-8 run, same selection
+            max_d = std::max(max_d, (double) std::fabs(h_attn_r[i] - h_at5[i]));   // [1/7]'s mode-8 run, same selection
             m0 = std::max(m0, (double) std::fabs(h_at5[i]));
         }
         const bool eok = max_d / m0 < 0.25;
-        std::printf("[5/5] mode 8 vs mode 0 on the same KV (random cells): max abs %.2e, relative %.2e %s\n", max_d,
+        std::printf("[5/7] mode 8 vs mode 0 on the same KV (random cells): max abs %.2e, relative %.2e %s\n", max_d,
                     max_d / m0, eok ? "(within sanity bound)" : "(OUT OF BOUND)");
         if (!eok) g_fail = 1;
+    }
+
+    // [6/7] graph capture + replay of the step append: the captured kernel reads its position from device
+    // memory (step[kStepPos]), like every other capturable QSA kernel, so replaying the SAME graph with a
+    // different position must land in a different row. The negative control is qsa_parity_decode.cpp's
+    // indexer test: "row 0 correct" alone could pass for a graph with a baked-in position; "the graph's bytes
+    // equal two direct appends' bytes AND row 0 differs from row 1" cannot.
+    {
+        const int cap = 8, gpages = cap / P;   // two blocks of the base page size
+        std::vector<int32_t> gtab(gpages);
+        for (int i = 0; i < gpages; ++i) gtab[i] = i;
+        int32_t* d_gtab = dalloc<int32_t>(gpages);
+        ck(cudaMemcpy(d_gtab, gtab.data(), gtab.size() * 4, cudaMemcpyHostToDevice), "gtab");
+        uint8_t *d_gk = dalloc<uint8_t>((size_t) cap * H * k_row), *d_gv = dalloc<uint8_t>((size_t) cap * H * v_row);
+        uint8_t *d_gk2 = dalloc<uint8_t>((size_t) cap * H * k_row), *d_gv2 = dalloc<uint8_t>((size_t) cap * H * v_row);
+        float *d_gcur = dalloc<float>((size_t) H * D), *d_gvcur = dalloc<float>((size_t) H * D);
+        int32_t* d_gstep = dalloc<int32_t>(k::kStepCount);
+        // the two rows: distinct random rotated K/V (the fixture's first cells are the edge rows)
+        std::vector<float> X((size_t) H * D), Y((size_t) H * D);
+        for (auto& x : X) x = nd(rng);
+        for (auto& x : Y) x = nd(rng);
+        std::vector<float> Xrot(X), Yrot(Y);
+        for (int h = 0; h < H; ++h) {
+            fwht256_host_reference(Xrot.data() + (size_t) h * D);
+            fwht256_host_reference(Yrot.data() + (size_t) h * D);
+        }
+        auto append_direct = [&](const std::vector<float>& kx, const std::vector<float>& vx, int pos) {
+            ck(cudaMemcpy(d_gcur, kx.data(), kx.size() * 4, cudaMemcpyHostToDevice), "gk");
+            ck(cudaMemcpy(d_gvcur, vx.data(), vx.size() * 4, cudaMemcpyHostToDevice), "gv");
+            int32_t st[k::kStepCount];
+            k::qsa_step_fill(st, pos, s);
+            ck(cudaMemcpy(d_gstep, st, sizeof st, cudaMemcpyHostToDevice), "gst");
+            k::kv_append_turboquant_step(d_gk2, d_gv2, d_gtab, d_gstep, d_gcur, d_gvcur, s, consts, nullptr);
+            ck(cudaDeviceSynchronize(), "gdir sync");
+        };
+        // the direct reference: X at position 0, Y at position 1
+        append_direct(Xrot, Xrot, 0);
+        append_direct(Yrot, Yrot, 1);
+        // capture ONE step-append call, then replay the same graph with a different position each time.
+        // The buffer setup stays outside the capture window: qsa_parity_decode.cpp's indexer test captures
+        // the call alone, and a legacy-stream memcpy inside a ThreadLocal capture of a blocking stream is
+        // a capture violation.
+        int32_t st0[k::kStepCount];
+        k::qsa_step_fill(st0, 0, s);
+        ck(cudaMemcpy(d_gstep, st0, sizeof st0, cudaMemcpyHostToDevice), "gst0");
+        ck(cudaMemcpy(d_gcur, Xrot.data(), Xrot.size() * 4, cudaMemcpyHostToDevice), "gkx");
+        ck(cudaMemcpy(d_gvcur, Xrot.data(), Xrot.size() * 4, cudaMemcpyHostToDevice), "gvx");
+        cudaStream_t cs = nullptr;
+        ck(cudaStreamCreate(&cs), "cs");
+        ck(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal), "begincap");
+        k::kv_append_turboquant_step(d_gk, d_gv, d_gtab, d_gstep, d_gcur, d_gvcur, s, consts, (void*) cs);
+        cudaGraph_t g = nullptr;
+        ck(cudaStreamEndCapture(cs, &g), "endcap");
+        ck(cudaStreamDestroy(cs), "csd");
+        cudaGraphExec_t ex = nullptr;
+        ck(cudaGraphInstantiate(&ex, g, 0), "inst");
+        ck(cudaGraphLaunch(ex, nullptr), "launchA");   // replay A: X at position 0 (buffers already set)
+        int32_t st1[k::kStepCount];
+        k::qsa_step_fill(st1, 1, s);
+        ck(cudaMemcpy(d_gstep, st1, sizeof st1, cudaMemcpyHostToDevice), "gst1");
+        ck(cudaMemcpy(d_gcur, Yrot.data(), Yrot.size() * 4, cudaMemcpyHostToDevice), "gky");
+        ck(cudaMemcpy(d_gvcur, Yrot.data(), Yrot.size() * 4, cudaMemcpyHostToDevice), "gvy");
+        ck(cudaGraphLaunch(ex, nullptr), "launchB");   // replay B: Y at position 1, same graph
+        ck(cudaDeviceSynchronize(), "g sync");
+        // the graph's bytes must equal the two direct appends' bytes...
+        std::vector<uint8_t> gk1((size_t) cap * H * k_row), gv1(gk1.size()), gk2(gk1.size()), gv2(gk1.size());
+        ck(cudaMemcpy(gk1.data(), d_gk, gk1.size(), cudaMemcpyDeviceToHost), "gk1");
+        ck(cudaMemcpy(gv1.data(), d_gv, gv1.size(), cudaMemcpyDeviceToHost), "gv1");
+        ck(cudaMemcpy(gk2.data(), d_gk2, gk2.size(), cudaMemcpyDeviceToHost), "gk2");
+        ck(cudaMemcpy(gv2.data(), d_gv2, gv2.size(), cudaMemcpyDeviceToHost), "gv2");
+        const bool same = gk1 == gk2 && gv1 == gv2;
+        // ...and cell 0's row (replay A) must differ from cell 1's (replay B): a baked-in position would
+        // have written row 0 twice and left row 1 at zero.
+        int rows_differ = 0;
+        for (int h = 0; h < H; ++h) {
+            const size_t r0 = ((size_t) (0 / P) * H + h) * P + 0 % P;
+            const size_t r1 = ((size_t) (1 / P) * H + h) * P + 1 % P;
+            rows_differ +=
+                std::memcmp(gk1.data() + r0 * k_row, gk1.data() + r1 * k_row, (size_t) k_row) != 0;
+        }
+        const bool gok = same && rows_differ == H;
+        std::printf(
+            "[6/7] step-append graph capture + replay: %s (bytes == direct appends, %d of %d head rows differ)\n",
+            gok ? "PASS" : "FAIL", rows_differ, H);
+        if (!gok) g_fail = 1;
+        ck(cudaGraphExecDestroy(ex), "exd");
+        ck(cudaGraphDestroy(g), "gd");
+    }
+
+    // [7/7] the segmented form (the batch-record window's call, record_qsa.cpp): rows of one window attend through
+    // per-row slots - two slots over the SAME pools, one with the base table, one with a permuted table, so a row's
+    // result proves its slot's page table and its per-row selection. The qsa_seg.hpp contract: bitwise what the
+    // batched form gives those rows; checked here against the pool-bytes reference, the permuted row's cells mapped
+    // through the permuted table (cell c lives at physical row perm[c/P]*P + c%P).
+    {
+        const int nq = 3;
+        std::vector<int32_t> tperm(pages);
+        for (int i = 0; i < pages; ++i) tperm[i] = (i * 7 + 5) % pages;
+        int32_t* d_tperm = dalloc<int32_t>(pages);
+        ck(cudaMemcpy(d_tperm, tperm.data(), (size_t) pages * 4, cudaMemcpyHostToDevice), "tperm");
+        k::QsaSegSlot slots[2];
+        slots[0].k_tq = d_ktq; slots[0].v_tq = d_vtq; slots[0].tq = consts; slots[0].page_table = d_table;
+        slots[1].k_tq = d_ktq; slots[1].v_tq = d_vtq; slots[1].tq = consts; slots[1].page_table = d_tperm;
+        k::QsaSeg rows[3] = {{0, 0, 0, 0}, {1, 0, 0, 0}, {0, 0, 0, 0}};
+        k::QsaSeg segs[2] = {{0, 0, 0, 0}, {1, 0, 0, 0}};
+        k::QsaSegSlot* d_slots = dalloc<k::QsaSegSlot>(2);
+        ck(cudaMemcpy(d_slots, slots, sizeof slots, cudaMemcpyHostToDevice), "slots");
+        k::QsaSeg* d_rows = dalloc<k::QsaSeg>(3);
+        ck(cudaMemcpy(d_rows, rows, sizeof rows, cudaMemcpyHostToDevice), "rows");
+        k::QsaSeg* d_segs = dalloc<k::QsaSeg>(2);
+        ck(cudaMemcpy(d_segs, segs, sizeof segs, cudaMemcpyHostToDevice), "segs");
+        k::QsaSegTable tab;
+        tab.slots = d_slots; tab.rows = d_rows; tab.segs = d_segs; tab.n_rows = nq; tab.n_seg = 2;
+        std::vector<float> qb((size_t) nq * QH * D);
+        for (int i = 0; i < nq; ++i) std::memcpy(&qb[(size_t) i * QH * D], qrot.data(), (size_t) QH * D * 4);
+        float* d_qb = dalloc<float>(qb.size());
+        ck(cudaMemcpy(d_qb, qb.data(), qb.size() * 4, cudaMemcpyHostToDevice), "qb7");
+        std::vector<int32_t> ids2((size_t) nq * cells);
+        for (int i = 0; i < nq; ++i)
+            for (int c = 0; c < cells; ++c) ids2[(size_t) i * cells + c] = c;
+        int32_t* d_ids2 = dalloc<int32_t>(ids2.size());
+        ck(cudaMemcpy(d_ids2, ids2.data(), ids2.size() * 4, cudaMemcpyHostToDevice), "ids7");
+        int32_t* d_steps2 = dalloc<int32_t>((size_t) nq * k::kStepCount);
+        for (int i = 0; i < nq; ++i) {
+            int32_t st[k::kStepCount];
+            k::qsa_step_fill(st, cells - 1 - i, s);
+            st[k::kStepWidth] = cells - i;
+            ck(cudaMemcpy(d_steps2 + i * k::kStepCount, st, sizeof st, cudaMemcpyHostToDevice), "steps7");
+        }
+        float* d_scr2 = dalloc<float>(k::qsa_decode_attn_scratch_floats(cells, s) * nq + 64);
+        float* d_at2 = dalloc<float>((size_t) nq * QH * D);
+        k::qsa_decode_attn_seg_tq(d_qb, tab, d_ids2, d_steps2, cells, s, d_scr2, d_at2, nq, nullptr);
+        k::fwht256_inplace_cuda(d_at2, (int64_t) nq * QH, nullptr);
+        ck(cudaDeviceSynchronize(), "attn7 sync");
+        std::vector<float> h_at2((size_t) nq * QH * D);
+        ck(cudaMemcpy(h_at2.data(), d_at2, h_at2.size() * 4, cudaMemcpyDeviceToHost), "at7");
+        std::vector<int32_t> cmap2(cells);
+        for (int i = 0; i < cells; ++i) cmap2[i] = tperm[i / P] * P + i % P;
+        double max_s = 0.0;
+        std::vector<float> ref;
+        for (int i = 0; i < nq; ++i) {
+            const int w = cells - i;
+            ref_tq(qrot.data(), w, i == 1 ? cmap2.data() : nullptr, ref);
+            for (int h = 0; h < QH; ++h)
+                for (int d = 0; d < D; ++d)
+                    max_s = std::max(max_s,
+                                     (double) std::fabs(h_at2[((size_t) i * QH + h) * D + d] - ref[(size_t) h * D + d]));
+        }
+        const bool sok = max_s < 5e-3;
+        std::printf("[7/7] segmented attention (2 slots, per-row page tables): %s (vs pool-bytes ref %.2e)\n",
+                    sok ? "PASS" : "FAIL", max_s);
+        if (!sok) g_fail = 1;
     }
 
     std::printf(g_fail ? "qsa_tq_attn_parity: FAIL\n" : "qsa_tq_attn_parity: PASS\n");

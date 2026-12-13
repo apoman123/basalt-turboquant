@@ -9,7 +9,10 @@
 //   3. the gather (folded key + dequantized value) and the QJL sketch vs the host references, bitwise;
 //   4. unbiasedness through the device fold: E[<q, khat_folded>] = <q, k> over 32 projections x 64 keys;
 //   5. position/window independence and page-size invariance (1, 4 and 512 with permuted tables);
-//   6. timing: us/call and achieved GB/s for append step/batch and gather at cap 2048.
+//   6. timing: us/call and achieved GB/s for append step/batch and gather at cap 2048;
+//   7. growth across appends: two batch appends at different positions (a 128-cell pool over 32 pages),
+//      then ONE gather spanning both - the storage half of the decode cycle (attention is read-only over
+//      the pools, proven by qsa_tq_attn_parity).
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_turboquant.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -38,7 +41,7 @@ template <typename T> T* dalloc(size_t n) {
     return p;
 }
 void report(int group, const char* name, bool ok, const char* fmt, double a, double b) {
-    std::printf("[%d/6] %s: %s", group, name, ok ? "PASS" : "FAIL");
+    std::printf("[%d/7] %s: %s", group, name, ok ? "PASS" : "FAIL");
     if (fmt != nullptr) std::printf(fmt, a, b);
     std::printf("\n");
     if (!ok) g_fail = 1;
@@ -224,7 +227,7 @@ int main() {
     float *d_kcur = dalloc<float>((size_t) H * D), *d_vcur = dalloc<float>((size_t) H * D);
     int32_t* d_step = dalloc<int32_t>(k::kStepCount);
 
-    // ---- [1/6] the step append, cell by cell
+    // ---- [1/7] the step append, cell by cell
     int append_bad = 0;
     for (int c = 0; c < cells; ++c) {
         ck(cudaMemcpy(d_kcur, &Krot[(size_t) c * H * D], (size_t) H * D * 4, cudaMemcpyHostToDevice), "kcur");
@@ -248,10 +251,10 @@ int main() {
                 if (std::memcmp(vg, rv[(size_t) c * H + h].data(), (size_t) v_row) != 0) ++append_bad;
             }
     }
-    report(1, "step append (rotated K/V), bitwise vs the host packers", append_bad == 0, " (%d bad rows)",
+    report(1, "step append (rotated K/V), bitwise vs the host packers", append_bad == 0, " (%.0f bad rows)",
            (double) append_bad, 0.0);
 
-    // ---- [2/6] the prompt batch packer over the same 64 cells at pos 0 (identity table)
+    // ---- [2/7] the prompt batch packer over the same 64 cells at pos 0 (identity table)
     const int T = 64;
     uint8_t* d_kb = dalloc<uint8_t>((size_t) cells * H * k_row);
     uint8_t* d_vb = dalloc<uint8_t>((size_t) cells * H * v_row);
@@ -281,10 +284,10 @@ int main() {
                     ++prompt_bad;
             }
     }
-    report(2, "prompt batch packer, bitwise vs the same references", prompt_bad == 0, " (%d bad rows)",
+    report(2, "prompt batch packer, bitwise vs the same references", prompt_bad == 0, " (%.0f bad rows)",
            (double) prompt_bad, 0.0);
 
-    // ---- [3/6] the gather (folded key + dequantized value) and the QJL sketch, bitwise
+    // ---- [3/7] the gather (folded key + dequantized value) and the QJL sketch, bitwise
     std::vector<int32_t> ids(cells);
     for (int i = 0; i < cells; ++i) ids[i] = i;
     int32_t* d_ids = dalloc<int32_t>(cells);
@@ -353,9 +356,9 @@ int main() {
         }
     }
     report(3, "gather (fold) + sketch, bitwise vs the host references", gather_bad == 0 && sketch_bad == 0,
-           " (%d gather, %d sketch bad)", (double) gather_bad, (double) sketch_bad);
+           " (%.0f gather, %.0f sketch bad)", (double) gather_bad, (double) sketch_bad);
 
-    // ---- [4/6] unbiasedness through the device fold: 32 projections x 64 random keys
+    // ---- [4/7] unbiasedness through the device fold: 32 projections x 64 random keys
     {
         const int nS = 32, nKeys = 64;
         std::vector<double> errs;
@@ -423,7 +426,7 @@ int main() {
                0.0);
     }
 
-    // ---- [5/6] position/window independence and page-size invariance
+    // ---- [5/7] position/window independence and page-size invariance
     {
         // the same key at two positions must store the same bytes
         std::vector<float> X((size_t) H * D);
@@ -529,7 +532,7 @@ int main() {
                nullptr, 0.0, 0.0);
     }
 
-    // ---- [6/6] timing: us/call and achieved GB/s at cap 2048 (informational)
+    // ---- [6/7] timing: us/call and achieved GB/s at cap 2048 (informational)
     {
         const int cap = 2048;
         const int t_pages = cap / P;
@@ -595,6 +598,108 @@ int main() {
         std::printf("       (gather also streams the 256 KiB S matrix per block from L2)\n");
         ck(cudaEventDestroy(t0), "ev");
         ck(cudaEventDestroy(t1), "ev");
+    }
+
+    // ---- [7/7] growth across appends: two batch appends at different positions, then one gather that
+    // spans both. The pool is 128 cells over a 32-page identity table (page_size 4): cells 0..63 come from
+    // the fixture at pos0 0, cells 64..127 from fresh random rows at pos0 64. The pool bytes and the gathered
+    // fold must both match the host references bitwise.
+    {
+        const int cap = 128, gpages = cap / P;
+        std::vector<int32_t> gtab(gpages);
+        for (int i = 0; i < gpages; ++i) gtab[i] = i;
+        int32_t* d_gtab = dalloc<int32_t>(gpages);
+        ck(cudaMemcpy(d_gtab, gtab.data(), gtab.size() * 4, cudaMemcpyHostToDevice), "gtab");
+        uint8_t *d_gk = dalloc<uint8_t>((size_t) cap * H * k_row), *d_gv = dalloc<uint8_t>((size_t) cap * H * v_row);
+        // batch 1: the fixture's first 64 cells (already rotated, references rk/rv); batch 2: 64 fresh rows
+        k::kv_append_turboquant(d_gk, d_gv, d_gtab, 0, 64, d_K, d_V, s, consts, nullptr);
+        std::vector<float> K2((size_t) 64 * H * D), V2((size_t) 64 * H * D);
+        for (auto& x : K2) x = nd(rng) * 0.5f;
+        for (auto& x : V2) x = nd(rng) * 0.5f;
+        std::vector<float> K2rot(K2), V2rot(V2);
+        for (int c = 0; c < 64 * H; ++c) {
+            fwht256_host_reference(K2rot.data() + (size_t) c * D);
+            fwht256_host_reference(V2rot.data() + (size_t) c * D);
+        }
+        float *d_K2 = dalloc<float>(K2rot.size()), *d_V2 = dalloc<float>(V2rot.size());
+        ck(cudaMemcpy(d_K2, K2rot.data(), K2rot.size() * 4, cudaMemcpyHostToDevice), "K2");
+        ck(cudaMemcpy(d_V2, V2rot.data(), V2rot.size() * 4, cudaMemcpyHostToDevice), "V2");
+        k::kv_append_turboquant(d_gk, d_gv, d_gtab, 64, 64, d_K2, d_V2, s, consts, nullptr);
+        ck(cudaDeviceSynchronize(), "growth sync");
+        // the host references for all 128 cells
+        std::vector<std::vector<uint8_t>> rk2((size_t) cap * H), rv2((size_t) cap * H);
+        for (int c = 0; c < cap; ++c)
+            for (int h = 0; h < H; ++h) {
+                const std::vector<float>& src = c < 64 ? Krot : K2rot;
+                const std::vector<float>& srcv = c < 64 ? Vrot : V2rot;
+                const size_t b = c < 64 ? (size_t) c : (size_t) (c - 64);
+                quantize_tq_key_host(&src[(b * H + h) * D], S_host.data(), centroids, boundaries, D,
+                                     rk2[(size_t) c * H + h]);
+                quantize_tq_value_host(&srcv[(b * H + h) * D], D, rv2[(size_t) c * H + h]);
+            }
+        // the pool bytes, then one gather spanning both appends
+        int grow_bad = 0;
+        {
+            std::vector<uint8_t> hk((size_t) cap * H * k_row), hv((size_t) cap * H * v_row);
+            ck(cudaMemcpy(hk.data(), d_gk, hk.size(), cudaMemcpyDeviceToHost), "grow k");
+            ck(cudaMemcpy(hv.data(), d_gv, hv.size(), cudaMemcpyDeviceToHost), "grow v");
+            for (int c = 0; c < cap; ++c)
+                for (int h = 0; h < H; ++h) {
+                    const long long row = ((long long) (c / P) * H + h) * P + c % P;
+                    if (std::memcmp(hk.data() + (size_t) row * k_row, rk2[(size_t) c * H + h].data(),
+                                    (size_t) k_row) != 0)
+                        ++grow_bad;
+                    if (std::memcmp(hv.data() + (size_t) row * v_row, rv2[(size_t) c * H + h].data(),
+                                    (size_t) v_row) != 0)
+                        ++grow_bad;
+                }
+        }
+        std::vector<int32_t> gids(cap);
+        for (int i = 0; i < cap; ++i) gids[i] = i;
+        int32_t* d_gids = dalloc<int32_t>(cap);
+        ck(cudaMemcpy(d_gids, gids.data(), cap * 4, cudaMemcpyHostToDevice), "gids");
+        int32_t gst[k::kStepCount];
+        k::qsa_step_fill(gst, cap - 1, s);
+        gst[k::kStepWidth] = cap;
+        int32_t* d_gst = dalloc<int32_t>(k::kStepCount);
+        ck(cudaMemcpy(d_gst, gst, sizeof gst, cudaMemcpyHostToDevice), "gst");
+        uint16_t *d_gksc = dalloc<uint16_t>((size_t) cap * H * D), *d_gvsc = dalloc<uint16_t>((size_t) cap * H * D);
+        k::kv_gather_turboquant_step(d_gk, d_gv, d_gtab, d_gids, d_gst, cap, s, consts, d_gksc, d_gvsc, nullptr);
+        ck(cudaDeviceSynchronize(), "growth gather sync");
+        {
+            std::vector<uint16_t> h_ksc((size_t) cap * H * D), h_vsc((size_t) cap * H * D);
+            ck(cudaMemcpy(h_ksc.data(), d_gksc, h_ksc.size() * 2, cudaMemcpyDeviceToHost), "gksc");
+            ck(cudaMemcpy(h_vsc.data(), d_gvsc, h_vsc.size() * 2, cudaMemcpyDeviceToHost), "gvsc");
+            for (int c = 0; c < cap; ++c)
+                for (int h = 0; h < H; ++h) {
+                    const auto& kr = rk2[(size_t) c * H + h];
+                    const auto& vr = rv2[(size_t) c * H + h];
+                    const uint16_t* knorm = reinterpret_cast<const uint16_t*>(kr.data() + D / 4 + D / 8);
+                    const float norm = k::f32_from_f16(knorm[0]), res_norm = k::f32_from_f16(knorm[1]);
+                    const float qjl = qjl_scale * res_norm;
+                    std::vector<float> signs((size_t) D);
+                    for (int d = 0; d < D; ++d) signs[(size_t) d] = k::tq_sign_at(kr.data() + D / 4, d);
+                    for (int d = 0; d < D; ++d) {
+                        float corr = 0.0f;
+                        for (int j = 0; j < D; ++j)
+                            corr = std::fma(S_host[(size_t) j * D + d], signs[(size_t) j], corr);
+                        const int code = k::tq_code_at(kr.data(), d);
+                        const float want = k::f16_from_f32(norm * centroids[code] + qjl * corr);
+                        if (h_ksc[((size_t) c * H + h) * D + d] != want) ++grow_bad;
+                        const int g = d / 32, e = d % 32;
+                        uint16_t db, mb;
+                        std::memcpy(&db, vr.data() + (size_t) g * 20, 2);
+                        std::memcpy(&mb, vr.data() + (size_t) g * 20 + 2, 2);
+                        const int qcode = (vr[(size_t) g * 20 + 4 + e / 2] >> (4 * (e % 2))) & 15;
+                        const float vval = k::f32_from_f16(db) * (float) qcode + k::f32_from_f16(mb);
+                        if (h_vsc[((size_t) c * H + h) * D + d] != k::f16_from_f32(vval)) ++grow_bad;
+                    }
+                }
+        }
+        report(7, "growth across appends: 2 batch appends + 1 gather over 128 cells", grow_bad == 0,
+               " (%.0f bad)", (double) grow_bad, 0.0);
+        cudaFree(d_gtab); cudaFree(d_gk); cudaFree(d_gv); cudaFree(d_K2); cudaFree(d_V2);
+        cudaFree(d_gids); cudaFree(d_gst); cudaFree(d_gksc); cudaFree(d_gvsc);
     }
 
     std::printf(g_fail ? "kv_turboquant_parity: FAIL\n" : "kv_turboquant_parity: PASS\n");
