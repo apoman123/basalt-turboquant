@@ -372,6 +372,15 @@ target_include_directories(ple_reader_test PRIVATE ${_gpu_include_directories})
 target_link_libraries(ple_reader_test PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
 basalt_embed_manifest(ple_reader_test)
 basalt_gpu_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
+
+# The TurboQuant codec core (codebook solver, QJL projection, pack/unpack, estimator unbiasedness) against the
+# reference implementation's converged constants. Host math only, but it links the kernel lib for the solver.
+add_executable(kv_turboquant_codebook_parity tests/models/qwen4exp/kernels/kv_turboquant_codebook_parity.cpp)
+target_include_directories(kv_turboquant_codebook_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(kv_turboquant_codebook_parity PRIVATE model_qwen4exp_kernels kernels ${_gpu_runtime_target})
+basalt_embed_manifest(kv_turboquant_codebook_parity)
+basalt_cpu_test(NAME kv_turboquant_codebook_parity COMMAND kv_turboquant_codebook_parity)
+set_tests_properties(kv_turboquant_codebook_parity PROPERTIES TIMEOUT 300)
 endif()
 
 # The GPU test runs ON THE TARGET PC. `--selftest` allocates
