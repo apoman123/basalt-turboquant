@@ -159,6 +159,37 @@ bin/basalt-bench --model models/Qwen4-35B-A3B-NVFP4.basalt --quality /mnt/storag
 
 The pack SHA-256 is `82d6bdee6ec49ecf56ba38c55265d698d0954070ca8089c368820c14bfdd9371`; the raw logs and per-row output remain under `/mnt/storage/kld/qwen4-kv-20261209/` on the measurement machine.
 
+### TurboQuant (experimental)
+
+`--kv turboquant` uses 520 bytes per QSA cell versus INT8's 1,056 and FP16's 2,048: 50.8% less KV storage than
+INT8. K holds 2-bit Lloyd-Max codes and 1-bit QJL residual signs; V uses asymmetric 4-bit groups. It is resident-only
+(no `--kv-resident` or ring); the MTP drafter keeps INT8 KV. The cache saving is not a whole-model VRAM reduction.
+
+On the local `Qwen4-35B-A3B-NVFP4.basalt` pack (SHA-256
+`09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3d07c0`) and the same BF16 assistant reference above,
+release `af2d9e5f3` on an RTX 5070 Ti at a 300 W cap scored all 417 conversations and 205,459 assistant rows,
+including the long conversations, with a 36,864-token
+context. Both runs used 6,500 fixed expert-cache slots, `--adapt-every 0 --pool-workers 10 --spec 0` and the shipped
+`qwen4exp-40x256.prof`; experts not in VRAM ran from RAM. This pack differs bytewise from the RTX 5090 table's pack, so compare the two KV modes within this measurement, not across tables.
+
+| KV | KLD mean | Top-1 | PPL / BF16 reference |
+| --- | ---: | ---: | ---: |
+| INT8 | 0.07131 ± 0.00375 | 93.69 ± 0.25% | 1.04671 |
+| TurboQuant | 0.12916 ± 0.00629 | 91.26 ± 0.33% | 1.11366 |
+
+Paired over identical positions, TurboQuant costs KLD **+0.05786 ± 0.00275** and top-1 **-2.435 ± 0.100 points**
+against INT8. Error bars are standard errors from 2,000 conversation-bootstrap resamples in the Python scorer.
+These are reference-top-256-plus-leftover-bucket scores, not full-vocabulary exact KLD: missing reference ids use the
+row minimum as a bound (3,737,850 for INT8; 4,883,247 for TurboQuant). One target outside top-K is excluded from PPL.
+The per-row streams were independently validated against every conversation's source positions and target tokens.
+Raw runs, exact commands and paired statistics are retained in
+`/home/apoman123/.hermes/profiles/edith/artifacts/turboquant-2026-12-13/` on the measurement machine.
+The later batch-slot binding fix does not change the solo codec; final-revision serving is verified separately.
+
+The rotation reuses the engine's FWHT-256 path, not the paper's Haar-random rotation. The Gaussian QJL residual
+makes the inner-product estimator unbiased in expectation over its random projection; it does not make the fixed
+cache lossless or the softmax output unbiased. The measured quality loss is why this mode remains opt-in.
+
 ### Written conversations in transformers
 
 Teacher-forced over 28 written conversations (chat, code and reasoning turns, thinking off, rendered with Qwen's encoder), the

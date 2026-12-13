@@ -205,4 +205,32 @@ The cells a little below int8 (prose, C=64 steady, 500K) differ in acceptance, n
 
 `--kv-resident N` streams the cache from pinned RAM. With `nvfp4` the streamed cache takes the fused decode prelude and its slots share batch windows (the resolve runs on parallel blocks, PDL-linked), and its output is bitwise the resident cache's. Streamed `nvfp4` on the same card at 32K: structured output 1,152 tok/s against 1,178 resident, and 16 concurrent requests 4,359 against 4,488. At 128K and 500K it is 7 to 9% below resident (the PCIe page copies) and frees 2.7 GiB at 500K. Streamed `fp16` and `k8v4` still take turns.
 
-`--kv turboquant` (experimental) rotates both sides (the same FWHT-256 as `nvfp4`) and stores K as 2-bit Lloyd-Max codes with 1-bit QJL residual signs and V as asymmetric 4-bit groups: 520 bytes per cell against `int8`'s 1,056 and `fp16`'s 2,048 (25.4% of `fp16`). It is resident-only (no `--kv-resident`, no ring), keeps the MTP drafter on `int8`, and its rows run in shared batch windows.
+`--kv turboquant` (experimental) rotates both sides (the same FWHT-256 as `nvfp4`) and stores K as 2-bit Lloyd-Max codes with 1-bit QJL residual signs and V as asymmetric 4-bit groups: 520 bytes per cell against `int8`'s 1,056 and `fp16`'s 2,048 (25.4% of `fp16`). It is resident-only (no `--kv-resident`, no ring), keeps the MTP drafter on `int8`, and its rows run in shared batch windows. The [measured quality cost](../precision/qwen4-35b-a3b.md#turboquant-experimental) is substantially larger than INT8's; use it only when the smaller cache is worth that tradeoff.
+
+### TurboQuant measurements
+
+On an RTX 5070 Ti at a 300 W cap, release `ce6c3ed1d`, the local pack identified on the
+[precision page](../precision/qwen4-35b-a3b.md#turboquant-experimental), `basalt-bench -t conv --seed 42`,
+`--spec 0 --expert-cache 6500 --adapt-every 0 --pool-workers 10 --ram-reserve-mib 4096` and the shipped expert
+profile, cold-process ABBA runs gave:
+
+| Comparison | KV | tok/s mean (range) | ms/window mean |
+| --- | --- | ---: | ---: |
+| INT8 / TQ / TQ / INT8 | INT8 | 137.37 (137.32-137.42) | 7.280 |
+| same group | TurboQuant | 114.11 (113.96-114.26) | 8.763 |
+| K8V5 / TQ / TQ / K8V5 repeat | K8V5 | 121.89 (121.48-122.29) | 8.204 |
+| same repeat | TurboQuant | 114.82 (114.81-114.83) | 8.709 |
+
+With one-token windows, passes/s equals tok/s. TurboQuant was 16.9% slower than INT8 in its pair, and 5.8% slower
+than K8V5 in the repeated pair: the smaller cache is not a speed win here. The first K8V5 pair ranged from
+109.35 to 120.81 tok/s despite identical token/hit counts and reported ending clocks; its variance prompted the
+repeat above. Host/offload scheduling is a possible cause, not an established diagnosis. All twelve raw runs
+are retained, including that outlier. These are short greedy runs capped at 1,200 tokens; the modes stopped at
+845 (INT8), 964 (K8V5), and 1,131 (TurboQuant), so their generated continuations and routing workloads differ.
+
+The synthetic Flash-Next-shaped attention fixture (`qsa_tq_attn_parity`, 2,048 cells, 2 KV heads, 24 query heads,
+256 channels) measured captured attention at 32.94 us/call for INT8, 36.89 for K8V5 and 141.50 for TurboQuant
+(median of three sets of 400 replays). It excludes packing and rotations; the QJL projection remains part of
+TurboQuant attention. Compressed-pool throughput was 65.66 / 51.52 / 7.53 GB/s respectively, not total L2 traffic.
+These microbenchmarks are not the local pack's attention geometry and are not an end-to-end prediction.
+Raw timings and exact commands are in the precision page's evidence directory.
