@@ -382,7 +382,7 @@ basalt_embed_manifest(kv_turboquant_codebook_parity)
 basalt_cpu_test(NAME kv_turboquant_codebook_parity COMMAND kv_turboquant_codebook_parity)
 set_tests_properties(kv_turboquant_codebook_parity PROPERTIES TIMEOUT 300)
 
-# The TurboQuant host-side contracts: the pre-launch refusals (a forked child must die on the refusal path),
+# The TurboQuant host-side contracts: the pre-launch refusals (a child must exit on the refusal path),
 # the mode-8 pools binding and the CLI validators. No GPU: every check is host math or a pure function.
 add_executable(kv_tq_host_test tests/models/qwen4exp/kernels/kv_tq_host_test.cpp)
 target_include_directories(kv_tq_host_test PRIVATE ${_gpu_include_directories})

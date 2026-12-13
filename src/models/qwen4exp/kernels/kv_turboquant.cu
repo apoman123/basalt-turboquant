@@ -160,7 +160,7 @@ void check(const char* what) {
 }
 
 void validate(const QsaShapes& s, const char* what) {
-    if (s.head_dim % TQ_BLOCK != 0 || s.head_dim > kTqMaxHeadDim || s.n_head_kv <= 0 || s.page_size <= 0) {
+    if (s.head_dim <= 0 || s.head_dim % TQ_BLOCK != 0 || s.head_dim > kTqMaxHeadDim || s.n_head_kv <= 0 || s.page_size <= 0) {
         basalt::log::error("basalt", "kv_turboquant: %s: head_dim %lld must be a positive multiple of %d at most "
                                      "%d",
                            what, (long long) s.head_dim, TQ_BLOCK, kTqMaxHeadDim);
@@ -288,7 +288,7 @@ const TqLayerConsts& tq_shared_consts(int64_t head_dim) {
     const std::lock_guard<std::mutex> lock(mu);
     const auto it = consts.find(head_dim);
     if (it != consts.end()) return it->second;
-    if (head_dim % TQ_BLOCK != 0 || head_dim > kTqMaxHeadDim) {
+    if (head_dim <= 0 || head_dim % TQ_BLOCK != 0 || head_dim > kTqMaxHeadDim) {
         basalt::log::error("basalt", "kv_turboquant: shared consts need head_dim a positive multiple of %d at most %d, "
                                      "got %lld",
                            TQ_BLOCK, kTqMaxHeadDim, (long long) head_dim);
@@ -356,7 +356,7 @@ void kv_gather_turboquant_step(const uint8_t* k_tq, const uint8_t* v_tq, const i
 void tq_qjl_sketch(const float* q, const TqLayerConsts& consts, int64_t n_q, int64_t n_head, int64_t head_dim,
                    float* sketches, void* stream) {
     if (n_q <= 0 || n_head <= 0) return;
-    if (head_dim % TQ_BLOCK != 0 || head_dim > kTqMaxHeadDim) {
+    if (head_dim <= 0 || head_dim % TQ_BLOCK != 0 || head_dim > kTqMaxHeadDim) {
         basalt::log::error("basalt", "kv_turboquant: tq_qjl_sketch: head_dim %lld must be a positive multiple of "
                                      "%d at most %d",
                            (long long) head_dim, TQ_BLOCK, kTqMaxHeadDim);

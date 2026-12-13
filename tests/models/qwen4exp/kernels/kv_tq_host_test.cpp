@@ -1,5 +1,5 @@
 // tests/models/qwen4exp/kernels/kv_tq_host_test.cpp - the TurboQuant host-side contracts: every guard that
-// refuses bad input ends in std::exit(1) before a kernel launch, so each refusal check forks a child and
+// refuses bad input ends in std::exit(1) before a kernel launch, so each refusal check starts a child and
 // asserts the child died on the refusal path. The mode-8 pools binding and the CLI validators are plain
 // host functions. No GPU: nothing here allocates device memory or launches a kernel.
 //
@@ -25,56 +25,79 @@
 #include "basalt/models/qwen4exp/options.hpp"
 #include "models/qwen4exp/cli/options.hpp"
 
-#include <sys/wait.h>
-#include <unistd.h>
+#include "basalt/platform/process.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <string>
 
 namespace {
 
 int g_fail = 0;
+int g_child_case = -1;
+int g_case = 0;
 
+/// Reports a contract result and accumulates failures.
 void report(int group, const char* name, bool ok) {
     std::printf("[%d/6] %s: %s\n", group, name, ok ? "PASS" : "FAIL");
     if (!ok) ++g_fail;
 }
 
-// Runs fn in a forked child: the refusal path ends in std::exit(1), so a passing check is a child that died
-// with status 1. A child that reaches the end never exited - the guard did not fire - and fails the check.
-// The child's stderr carries the refusal's own message as evidence.
-void expect_exit1(int group, const char* name, void (*fn)()) {
-    std::fflush(nullptr);
-    const pid_t pid = fork();
-    if (pid == 0) {
-        fn();
-        std::_Exit(0);
+/// Runs one refusal in a fresh child and requires its explicit failure exit.
+void expect_exit1(int group, const char* name, const std::function<void()>& fn) {
+    const int index = g_case++;
+    if (g_child_case >= 0) {
+        if (index == g_child_case) {
+            fn();
+            std::exit(0);  // A returning guard did not refuse the input.
+        }
+        return;
     }
-    int status = 0;
-    waitpid(pid, &status, 0);
-    report(group, name, WIFEXITED(status) && WEXITSTATUS(status) == 1);
+    std::fflush(nullptr);
+    const int status = basalt::platform::spawn_and_wait(
+        {basalt::platform::module_path(), "--refusal", std::to_string(index)});
+    report(group, name, status == 1);
 }
 
 // Non-null dummy pointers: the refusals fire before any buffer is touched, and the geometry guards pass on
 // them, so exactly the refusal under test fires.
 template <typename T>
+/// Returns an opaque non-null pointer for guards that never dereference it.
 T* dummy() {
     return reinterpret_cast<T*>(0x1);
 }
 
+/// Checks invalid codec dimensions before any allocation or launch.
 void test_codec_refusals() {
     expect_exit1(1, "the codebook refuses head_dim < 3", [] {
         basalt::kernels::TqCodebook cb{};
         basalt::kernels::tq_lloyd_max_codebook(2, cb);
     });
     expect_exit1(1, "the QJL projection refuses d <= 0", [] { basalt::kernels::tq_qjl_matrix(nullptr, 0, 20260324u); });
-    expect_exit1(1, "the shared consts refuse head_dim 100", [] { basalt::kernels::tq_shared_consts(100); });
+    for (const int64_t dim : {0, -32, 100, 544}) {
+        expect_exit1(1, "shared consts refuse nonpositive, misaligned or excessive dimensions", [dim] {
+            basalt::kernels::tq_shared_consts(dim);
+        });
+        expect_exit1(1, "QJL sketch refuses nonpositive, misaligned or excessive dimensions", [dim] {
+            basalt::kernels::tq_qjl_sketch(nullptr, basalt::kernels::TqLayerConsts{}, 1, 1, dim, nullptr, nullptr);
+        });
+        expect_exit1(2, "append refuses nonpositive, misaligned or excessive dimensions", [dim] {
+            auto s = basalt::kernels::qsa_real_shapes();
+            s.head_dim = dim;
+            basalt::kernels::kv_append_turboquant_step(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, s,
+                                                       basalt::kernels::TqLayerConsts{}, nullptr);
+        });
+    }
     expect_exit1(1, "the QJL sketch refuses head_dim 100", [] {
         basalt::kernels::tq_qjl_sketch(nullptr, basalt::kernels::TqLayerConsts{}, 1, 1, 100, nullptr, nullptr);
     });
 }
 
+/// Checks the append geometry guard before a kernel launch.
 void test_append_refusal() {
     expect_exit1(2, "the step append refuses head_dim 100", [] {
         auto s = basalt::kernels::qsa_real_shapes();
@@ -84,6 +107,7 @@ void test_append_refusal() {
     });
 }
 
+/// Checks incomplete attention pools and invalid segmented geometry.
 void test_attention_refusals() {
     expect_exit1(3, "the step attention refuses incomplete TurboQuant pools", [] {
         basalt::kernels::QsaAttnPools pools;
@@ -109,6 +133,7 @@ void test_attention_refusals() {
     });
 }
 
+/// Checks that TurboQuant selects the QJL-capable prompt fallback.
 void test_prompt_refusal() {
     basalt::kernels::QsaAttnPools pools;
     pools.k_tq = dummy<uint8_t>();
@@ -119,6 +144,7 @@ void test_prompt_refusal() {
     report(4, "the prompt batch refuses TurboQuant pools (falls back to decode mode 8)", ok);
 }
 
+/// Checks that all codec constants and pools bind to mode eight.
 void test_pools_binding() {
     basalt::core::QsaState st{};
     st.kv_tq = true;
@@ -137,6 +163,7 @@ void test_pools_binding() {
     report(5, "qsa_attn_pools binds the mode-8 pools, the projection and the centroids", ok);
 }
 
+/// Checks opt-in selection and the streaming incompatibility.
 void test_cli_validators() {
     using basalt::models::qwen4exp::Options;
     using basalt::models::qwen4exp::cli::prepare_input_options;
@@ -165,10 +192,13 @@ void test_cli_validators() {
 
 }  // namespace
 
-int main() {
+/// Runs the host contracts or a single pre-launch refusal child.
+int main(int argc, char** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--refusal") == 0) g_child_case = std::atoi(argv[2]);
     test_codec_refusals();
     test_append_refusal();
     test_attention_refusals();
+    if (g_child_case >= 0) return 2;
     test_prompt_refusal();
     test_pools_binding();
     test_cli_validators();
