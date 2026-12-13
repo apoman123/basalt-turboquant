@@ -87,8 +87,8 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         return false;
     }
     std::fill_n(h_qseg_, basalt::kernels::kQsaSegMaxRows + kVerifyMaxT, QsaSeg{});
-    // the QSA chain's segment kernels need INT8, K8V5 or NVFP4 K/V (resident or streamed; NVFP4 is rotated, mode 6)
-    // in every slot; a batch's slots must all share one of these formats
+    // the QSA chain's segment kernels need INT8, K8V5, NVFP4 or TurboQuant K/V (resident or streamed; NVFP4 is
+    // rotated, mode 6) in every slot; a batch's slots must all share one of these formats
     if (!(qsa_dec_fused_supported(s))) {
         err = "verify: batch windows need the native QSA kernels";
         return false;
@@ -102,8 +102,8 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         for (SessionState* x : slots) {
             const QsaState& st = x->qsa_states[qi];
             const bool packed4 = st.kv_q4 && st.kv_rot && st.kv_mode <= 1 && !st.kv_hybrid && !st.kv_k8v5;
-            if ((st.kv_mode > 1 || (st.kv_rot && !st.kv_k8v5) || st.kv_hybrid || st.kv_q4) && !packed4) {
-                err = "verify: batch windows need INT8, K8V5, NVFP4 or resident FP16 K/V";
+            if ((st.kv_mode > 1 || (st.kv_rot && !st.kv_k8v5 && !st.kv_tq) || st.kv_hybrid || st.kv_q4) && !packed4) {
+                err = "verify: batch windows need INT8, K8V5, NVFP4, TurboQuant or resident FP16 K/V";
                 return false;
             }
             const int mode = qsa_kv_mode_code(st);

@@ -19,6 +19,8 @@ int main() {
     check(kv_has_batch_kernels("k8v5", 1024), "a resident-budget k8v5 runs shared windows");
     check(kv_has_batch_kernels("nvfp4", 0), "a resident nvfp4 runs shared windows (rotated keys, gated in the merge)");
     check(kv_has_batch_kernels("nvfp4", 20480), "a streamed nvfp4 runs shared windows");
+    check(kv_has_batch_kernels("turboquant", 0), "turboquant runs shared windows (mode 8 segment attention)");
+    check(kv_has_batch_kernels("turboquant", 1024), "a resident-budget turboquant runs shared windows");
     check(!kv_has_batch_kernels("k8v4", 0), "k8v4 has no segment attention: it takes turns");
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
