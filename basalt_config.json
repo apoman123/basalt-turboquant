@@ -1,0 +1,15 @@
+{
+  "version": 2,
+  "models": [{ 
+    "model": "~/model_weights/Qwen4-35B-A3B-NVFP4.basalt", 
+    "alias": "qwen4", 
+    "gpu": 0, 
+    "kv": "turboquant", 
+    "tq-k-bits": 3, 
+    "tq-v-bits": 3, 
+    "max-context": 1048576,
+    "answer-room": 131072,
+    "reasoning-budget-tokens": 262144
+    }],
+  "server": { "port": 8080 }
+}
